@@ -25,6 +25,7 @@ export default function Lobby() {
     currentUserId,
     quizStatus,
     isSupabaseMode,
+    isDemoMode,
     persistenceMode,
     supabaseError,
     isRestoringSession,
@@ -63,6 +64,7 @@ export default function Lobby() {
     }
   }, [
     isSupabaseMode,
+    isDemoMode,
     persistenceMode,
     circle,
     isSessionActive,
@@ -158,7 +160,10 @@ export default function Lobby() {
     }
   };
 
-  const isLive = isSupabaseMode && persistenceMode === 'supabase';
+  const isLive =
+    !isDemoMode &&
+    isSupabaseMode &&
+    Boolean((import.meta.env.VITE_SUPABASE_URL || '').trim());
 
   return (
     <main className="w-full max-w-md mx-auto px-4 pt-4 pb-12 space-y-5">
@@ -196,7 +201,7 @@ export default function Lobby() {
                 }`}
               >
                 <Radio className={`w-3 h-3 ${isLive ? 'animate-pulse' : ''}`} />
-                {isLive ? 'LIVE SYNC' : 'DEMO MODE'}
+                {isLive ? 'LIVE ROOM' : 'DEMO MODE'}
               </span>
             </div>
             <h1 className="font-display font-extrabold text-2xl sm:text-[28px] leading-tight text-off-white mt-2 break-words">

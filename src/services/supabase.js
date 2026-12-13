@@ -3,27 +3,35 @@ import { createClient } from '@supabase/supabase-js';
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+// Demo mode ONLY activates when VITE_SUPABASE_URL is completely empty
+export const isDemoMode = !supabaseUrl;
+export const isSupabaseConfigured = !isDemoMode;
 
 let supabaseClient = null;
 let supabaseInitError = null;
 
 if (isSupabaseConfigured) {
-  try {
-    supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: true,
-      },
-      realtime: {
-        params: {
-          eventsPerSecond: 10,
+  if (!supabaseAnonKey) {
+    supabaseInitError = new Error(
+      'VITE_SUPABASE_ANON_KEY belum diisi. Periksa Environment Variables.'
+    );
+  } else {
+    try {
+      supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: true,
         },
-      },
-    });
-  } catch (err) {
-    supabaseInitError = err;
+        realtime: {
+          params: {
+            eventsPerSecond: 10,
+          },
+        },
+      });
+    } catch (err) {
+      supabaseInitError = err;
+    }
   }
 }
 

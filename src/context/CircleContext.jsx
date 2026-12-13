@@ -27,6 +27,7 @@ import {
 } from '../services/circleService';
 import {
   ensureAnonymousAuth,
+  isDemoMode,
   isSupabaseConfigured,
   supabaseConfigError,
 } from '../services/supabase';
@@ -1086,7 +1087,10 @@ export function CircleProvider({ children }) {
           targetMemberId,
         });
       } catch (err) {
-        console.warn('[CIRCLE?!] Vote submission failed:', err?.message);
+        console.error('[CIRCLE?!] Vote submission failed:', err);
+        setSupabaseError(
+          formatSupabaseError(err, 'Gagal menyimpan vote ke Supabase.')
+        );
       }
     }
   };
@@ -1223,6 +1227,7 @@ export function CircleProvider({ children }) {
     memberId: state.currentUserId || null,
     sessionId: state.session?.id || null,
     isSupabaseMode,
+    isDemoMode,
     authReady,
     supabaseError,
     isRestoringSession,
