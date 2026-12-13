@@ -51,21 +51,46 @@ export function buildQuestionKeyMap(rows = []) {
 export async function upsertUserProfile({ userId, displayName, avatarEmoji = '⚡' }) {
   if (!supabase || !userId) return null;
 
+  const cleanName = displayName.trim().slice(0, 32) || 'Bestie';
+
   const { data, error } = await supabase
     .from('users')
     .upsert(
       {
         id: userId,
-        display_name: displayName.trim().slice(0, 32) || 'Bestie',
+        display_name: cleanName,
         avatar_emoji: avatarEmoji,
         updated_at: new Date().toISOString(),
       },
       { onConflict: 'id' }
     )
     .select()
-    .single();
+    .maybeSingle();
 
-  if (error) throw error;
+  if (error) {
+    const errMsg = String(error.message || '');
+    if (
+      (error.code === 'PGRST204' || error.code === '42703') &&
+      errMsg.includes('display_name')
+    ) {
+      const { data: fallbackData, error: fallbackError } = await supabase
+        .from('users')
+        .upsert(
+          {
+            id: userId,
+            nickname: cleanName,
+          },
+          { onConflict: 'id' }
+        )
+        .select()
+        .maybeSingle();
+
+      if (fallbackError) throw fallbackError;
+      return fallbackData;
+    }
+    throw error;
+  }
+
   return data;
 }
 
@@ -298,7 +323,7 @@ export async function joinCircle(inviteCodeOrParams, nicknameArg) {
             .select('*')
             .eq('circle_id', circleRow.id)
             .eq('user_id', user.id)
-            .single();
+            .maybeSingle();
           if (retryError) throw retryError;
           currentMember = mapMemberRow(retryMember);
         } else {
@@ -351,6 +376,12 @@ export async function joinCircle(inviteCodeOrParams, nicknameArg) {
     if (existingMember) {
       currentMember = mapMemberRow(existingMember);
     }
+  }
+
+  if (!currentMember) {
+    throw new Error(
+      'Data member tidak ditemukan setelah join. Periksa RLS policy tabel members.'
+    );
   }
 
   const members = await fetchCircleMembers(circle.id);

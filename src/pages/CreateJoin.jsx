@@ -11,6 +11,26 @@ const QUICK_CIRCLE_NAMES = [
   'Delulu Club',
 ];
 
+function getReadableError(err) {
+  if (!err) return 'Unknown error';
+  if (typeof err === 'string') return err;
+  if (err.message) {
+    const extras = [
+      err.code ? `[${err.code}]` : '',
+      err.details || '',
+      err.hint ? `Hint: ${err.hint}` : '',
+    ]
+      .filter(Boolean)
+      .join(' — ');
+    return extras ? `${err.message} (${extras})` : err.message;
+  }
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
 export default function CreateJoin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -78,7 +98,8 @@ export default function CreateJoin() {
       });
       navigate('/lobby');
     } catch (err) {
-      setError(err?.message || 'Failed to create circle. Please try again.');
+      console.error('[CIRCLE?!] Create circle error:', err);
+      setError(getReadableError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -87,7 +108,10 @@ export default function CreateJoin() {
   const handleJoinSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
-    const cleanCode = inviteCode.trim().toUpperCase();
+    const cleanCode = inviteCode
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
     if (cleanCode.length !== 6) {
       setError('Invite code must be exactly 6 characters (e.g. AK2026).');
       return;
@@ -106,7 +130,8 @@ export default function CreateJoin() {
       });
       navigate('/lobby');
     } catch (err) {
-      setError(err?.message || 'Invite code not found or expired.');
+      console.error('[CIRCLE?!] Join circle error:', err);
+      setError(getReadableError(err));
     } finally {
       setIsSubmitting(false);
     }

@@ -28,6 +28,7 @@ export default function Lobby() {
     persistenceMode,
     supabaseError,
     isRestoringSession,
+    isLoading,
     refreshMembers,
     addDemoFriend,
     removeMember,
@@ -69,7 +70,7 @@ export default function Lobby() {
     navigate,
   ]);
 
-  if (isRestoringSession && !circle) {
+  if ((isLoading || isRestoringSession) && !circle) {
     return (
       <main className="w-full max-w-md mx-auto px-4 pt-12 pb-12">
         <div className="brutal-card p-6 text-center space-y-3">

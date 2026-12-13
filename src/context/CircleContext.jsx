@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AVATAR_PALETTE,
   DEMO_FRIENDS,
@@ -96,6 +97,32 @@ function readSavedActiveSession() {
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
+  }
+}
+
+function persistStateToSessionStorage(nextState) {
+  try {
+    sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(nextState));
+
+    if (nextState?.circle?.id && nextState?.currentUserId) {
+      const activeMember = (nextState.members || []).find(
+        (m) => m.id === nextState.currentUserId
+      );
+      const activeSessionPayload = {
+        circleId: nextState.circle.id,
+        memberId: nextState.currentUserId,
+        sessionId: nextState.session?.id || null,
+        nickname: activeMember?.nickname || nextState.nickname || '',
+      };
+      sessionStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify(activeSessionPayload)
+      );
+    } else {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota issues in private browsing
   }
 }
 
@@ -360,29 +387,7 @@ export function CircleProvider({ children }) {
   });
 
   useEffect(() => {
-    try {
-      sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-
-      if (state.circle?.id && state.currentUserId) {
-        const activeMember = state.members.find(
-          (m) => m.id === state.currentUserId
-        );
-        const activeSessionPayload = {
-          circleId: state.circle.id,
-          memberId: state.currentUserId,
-          sessionId: state.session?.id || null,
-          nickname: activeMember?.nickname || state.nickname || '',
-        };
-        sessionStorage.setItem(
-          SESSION_STORAGE_KEY,
-          JSON.stringify(activeSessionPayload)
-        );
-      } else {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
-      }
-    } catch {
-      // Ignore storage quota issues in private browsing
-    }
+    persistStateToSessionStorage(state);
   }, [state]);
 
   // Initialize Supabase Anonymous Auth on mount (never silently falls back to demo mode on errors)
@@ -709,7 +714,7 @@ export function CircleProvider({ children }) {
           }
         }
 
-        setState({
+        const nextState = {
           circle: created.circle,
           currentUserId: created.currentMember.id,
           nickname: created.currentMember.nickname || cleanNick,
@@ -722,16 +727,16 @@ export function CircleProvider({ children }) {
           rpcWrappedResults: null,
           quizStatus: 'idle',
           persistenceMode: 'supabase',
+        };
+        persistStateToSessionStorage(nextState);
+        flushSync(() => {
+          setState(nextState);
         });
 
         return created.circle;
       } catch (err) {
-        const errMessage = formatSupabaseError(
-          err,
-          'Gagal membuat circle di Supabase.'
-        );
-        console.error('[CIRCLE?!] Supabase createCircle error:', errMessage);
-        throw new Error(errMessage);
+        console.error('[CIRCLE?!] Supabase createCircle error:', err);
+        throw err;
       }
     }
 
@@ -754,21 +759,29 @@ export function CircleProvider({ children }) {
       createdBy: userId,
     };
 
-    setState({
+    const nextLocalState = {
       ...initialState,
       circle: newCircle,
       currentUserId: userId,
       nickname: cleanNick,
       members: [hostMember],
       persistenceMode: 'local',
+    };
+    persistStateToSessionStorage(nextLocalState);
+    flushSync(() => {
+      setState(nextLocalState);
     });
 
     return newCircle;
   };
 
   const joinCircle = async ({ inviteCode, nickname }) => {
-    const code = inviteCode.trim().toUpperCase().slice(0, 6);
-    const cleanNick = nickname.trim() || 'New Bestie';
+    const code = (inviteCode || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 6);
+    const cleanNick = (nickname || '').trim() || 'New Bestie';
 
     if (isSupabaseMode) {
       try {
@@ -791,7 +804,7 @@ export function CircleProvider({ children }) {
           joined.questionMap
         );
 
-        setState({
+        const nextState = {
           circle: joined.circle,
           currentUserId: joined.currentMember.id,
           nickname: joined.currentMember.nickname || cleanNick,
@@ -804,16 +817,16 @@ export function CircleProvider({ children }) {
           rpcWrappedResults: null,
           quizStatus: mapSessionStatusToQuizStatus(joined.session?.status),
           persistenceMode: 'supabase',
+        };
+        persistStateToSessionStorage(nextState);
+        flushSync(() => {
+          setState(nextState);
         });
 
         return joined.circle;
       } catch (err) {
-        const errMessage = formatSupabaseError(
-          err,
-          'Gagal bergabung ke circle di Supabase.'
-        );
-        console.error('[CIRCLE?!] Supabase joinCircle error:', errMessage);
-        throw new Error(errMessage);
+        console.error('[CIRCLE?!] Supabase joinCircle error:', err);
+        throw err;
       }
     }
 
@@ -829,11 +842,15 @@ export function CircleProvider({ children }) {
         (m) => m.nickname.toLowerCase() === cleanNick.toLowerCase()
       );
       if (existing) {
-        setState((prev) => ({
-          ...prev,
+        const nextExistingState = {
+          ...state,
           currentUserId: existing.id,
           nickname: existing.nickname,
-        }));
+        };
+        persistStateToSessionStorage(nextExistingState);
+        flushSync(() => {
+          setState(nextExistingState);
+        });
         return state.circle;
       }
 
@@ -845,12 +862,16 @@ export function CircleProvider({ children }) {
         isHost: false,
         isDemo: false,
       };
-      setState((prev) => ({
-        ...prev,
+      const nextAddedState = {
+        ...state,
         currentUserId: userId,
         nickname: cleanNick,
-        members: [...prev.members, newMember],
-      }));
+        members: [...state.members, newMember],
+      };
+      persistStateToSessionStorage(nextAddedState);
+      flushSync(() => {
+        setState(nextAddedState);
+      });
       return state.circle;
     }
 
@@ -871,13 +892,17 @@ export function CircleProvider({ children }) {
       createdBy: userId,
     };
 
-    setState({
+    const nextLocalState = {
       ...initialState,
       circle,
       currentUserId: userId,
       nickname: cleanNick,
       members: [joinedUser],
       persistenceMode: 'local',
+    };
+    persistStateToSessionStorage(nextLocalState);
+    flushSync(() => {
+      setState(nextLocalState);
     });
 
     return circle;
@@ -1201,6 +1226,7 @@ export function CircleProvider({ children }) {
     authReady,
     supabaseError,
     isRestoringSession,
+    isLoading: isRestoringSession || (isSupabaseMode && !authReady),
     wrappedResults,
     shareUrl,
     createCircle,
