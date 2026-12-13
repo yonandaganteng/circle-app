@@ -1,14 +1,41 @@
 import { ArrowRight, RefreshCw, Sparkles, Ticket, Users, Zap } from 'lucide-react';
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import StickerBadge from '../components/StickerBadge';
 import { useCircle } from '../context/CircleContext';
 import { HOME_PREVIEW_PRESETS } from '../data/mockQuestions';
 
 export default function Home() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { circle, quizStatus } = useCircle();
   const [presetIndex, setPresetIndex] = useState(0);
+
+  const rawCode = searchParams.get('code');
+  const inviteCodeParam = rawCode
+    ? rawCode
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 6)
+    : '';
+
+  useEffect(() => {
+    if (inviteCodeParam) {
+      navigate(`/start?code=${encodeURIComponent(inviteCodeParam)}`, {
+        replace: true,
+      });
+    }
+  }, [inviteCodeParam, navigate]);
+
+  if (inviteCodeParam) {
+    return (
+      <Navigate
+        to={`/start?code=${encodeURIComponent(inviteCodeParam)}`}
+        replace
+      />
+    );
+  }
 
   const activePreview = HOME_PREVIEW_PRESETS[presetIndex];
 

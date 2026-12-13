@@ -640,7 +640,6 @@ export function CircleProvider({ children }) {
 
   const ensureAuthUserId = useCallback(async () => {
     if (!isSupabaseMode) return null;
-    if (state.authUserId) return state.authUserId;
     const { user, error } = await ensureAnonymousAuth();
     if (error || !user) {
       const authMessage = formatSupabaseError(
@@ -651,9 +650,11 @@ export function CircleProvider({ children }) {
       throw new Error(authMessage);
     }
     setSupabaseError('');
-    setState((prev) => ({ ...prev, authUserId: user.id }));
+    setState((prev) =>
+      prev.authUserId === user.id ? prev : { ...prev, authUserId: user.id }
+    );
     return user.id;
-  }, [isSupabaseMode, state.authUserId]);
+  }, [isSupabaseMode]);
 
   const refreshMembers = useCallback(async () => {
     if (!isSupabaseMode || !state.circle?.id) return [];
@@ -730,7 +731,6 @@ export function CircleProvider({ children }) {
           'Gagal membuat circle di Supabase.'
         );
         console.error('[CIRCLE?!] Supabase createCircle error:', errMessage);
-        setSupabaseError(errMessage);
         throw new Error(errMessage);
       }
     }
@@ -795,7 +795,7 @@ export function CircleProvider({ children }) {
           circle: joined.circle,
           currentUserId: joined.currentMember.id,
           nickname: joined.currentMember.nickname || cleanNick,
-          authUserId: uid,
+          authUserId: joined.currentMember.userId || uid,
           members: joined.members,
           session: joined.session,
           questionMap: joined.questionMap,
@@ -813,7 +813,6 @@ export function CircleProvider({ children }) {
           'Gagal bergabung ke circle di Supabase.'
         );
         console.error('[CIRCLE?!] Supabase joinCircle error:', errMessage);
-        setSupabaseError(errMessage);
         throw new Error(errMessage);
       }
     }

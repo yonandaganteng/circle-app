@@ -123,9 +123,12 @@ export default function CreateJoin() {
         </h1>
       </div>
 
-      {/* Supabase Connection / Auth Error Banner */}
-      {supabaseError && (
-        <div className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3.5 text-xs font-semibold text-accent-coral leading-relaxed animate-pop-in">
+      {/* Supabase Connection / Auth Error Banner (pre-submit) */}
+      {supabaseError && !error && (
+        <div
+          role="alert"
+          className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3.5 text-xs font-semibold text-accent-coral leading-relaxed animate-pop-in"
+        >
           <p className="font-display font-extrabold uppercase tracking-wider text-[11px] mb-0.5">
             Supabase Error
           </p>
@@ -240,12 +243,6 @@ export default function CreateJoin() {
             </button>
           </div>
 
-          {error && (
-            <p className="text-xs font-semibold text-accent-coral bg-accent-coral/10 border border-accent-coral/40 rounded-xl px-3 py-2">
-              {error}
-            </p>
-          )}
-
           <button
             type="submit"
             disabled={isSubmitting}
@@ -263,6 +260,18 @@ export default function CreateJoin() {
               </>
             )}
           </button>
+
+          {error && (
+            <div
+              role="alert"
+              className="text-xs font-semibold text-off-white bg-accent-coral/15 border-2 border-accent-coral rounded-xl px-3.5 py-2.5 animate-pop-in"
+            >
+              <span className="font-display font-extrabold uppercase tracking-wider text-accent-coral mr-1.5">
+                Error:
+              </span>
+              {error}
+            </div>
+          )}
         </form>
       ) : (
         <form
@@ -311,12 +320,6 @@ export default function CreateJoin() {
             />
           </div>
 
-          {error && (
-            <p className="text-xs font-semibold text-accent-coral bg-accent-coral/10 border border-accent-coral/40 rounded-xl px-3 py-2">
-              {error}
-            </p>
-          )}
-
           <button
             type="submit"
             disabled={isSubmitting}
@@ -334,6 +337,18 @@ export default function CreateJoin() {
               </>
             )}
           </button>
+
+          {error && (
+            <div
+              role="alert"
+              className="text-xs font-semibold text-off-white bg-accent-coral/15 border-2 border-accent-coral rounded-xl px-3.5 py-2.5 animate-pop-in"
+            >
+              <span className="font-display font-extrabold uppercase tracking-wider text-accent-coral mr-1.5">
+                Gagal Join:
+              </span>
+              {error}
+            </div>
+          )}
         </form>
       )}
     </main>

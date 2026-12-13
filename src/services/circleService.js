@@ -172,23 +172,55 @@ export async function createCircleWithSession({
   };
 }
 
-export async function joinCircleWithCode({
-  inviteCode,
-  nickname,
-  userId,
-  emoji = '⚡',
-  color = AVATAR_PALETTE[1],
-}) {
+export async function joinCircle(inviteCodeOrParams, nicknameArg) {
   if (!supabase) throw new Error('Supabase client not configured');
 
-  const cleanCode = inviteCode.trim().toUpperCase().slice(0, 6);
-  const cleanNick = nickname.trim() || 'New Bestie';
+  const params =
+    typeof inviteCodeOrParams === 'object' && inviteCodeOrParams !== null
+      ? inviteCodeOrParams
+      : { inviteCode: inviteCodeOrParams, nickname: nicknameArg };
 
+  const cleanCode = (params.inviteCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+  const cleanNick = (params.nickname || '').trim() || 'New Bestie';
+  const emoji = params.emoji || '⚡';
+  const color = params.color || AVATAR_PALETTE[1];
+
+  if (cleanCode.length !== 6) {
+    throw new Error('Kode undangan harus tepat 6 karakter.');
+  }
+
+  // 1. Pastikan Anonymous Auth aktif sebelum akses tabel / RPC
+  const { data: sessionData, error: authSessionError } =
+    await supabase.auth.getSession();
+  if (authSessionError) throw authSessionError;
+
+  let user = sessionData?.session?.user || null;
+  if (!user) {
+    const { data: signInData, error: signInError } =
+      await supabase.auth.signInAnonymously();
+    if (signInError) throw signInError;
+    user = signInData?.user || signInData?.session?.user || null;
+  }
+
+  if (!user?.id) {
+    throw new Error('Gagal membuat sesi Anonymous Auth Supabase.');
+  }
+
+  // 2. Upsert record ke tabel `users` sebelum INSERT ke `members` (hindari foreign key error)
   await upsertUserProfile({
-    userId,
+    userId: user.id,
     displayName: cleanNick,
     avatarEmoji: emoji,
   });
+
+  // 3. Cari circle berdasarkan invite_code & cek/daftarkan member tanpa duplikat
+  let circle = null;
+  let currentMember = null;
+  let session = null;
 
   const { data: rpcData, error: rpcError } = await supabase.rpc(
     'join_circle_by_code',
@@ -200,14 +232,131 @@ export async function joinCircleWithCode({
     }
   );
 
-  if (rpcError) throw rpcError;
+  if (!rpcError && rpcData?.circle) {
+    circle = mapCircleRow(rpcData.circle);
+    currentMember = mapMemberRow(rpcData.member);
+    session = mapSessionRow(rpcData.session);
+  } else if (
+    rpcError &&
+    rpcError.code !== '42883' &&
+    rpcError.code !== 'PGRST202' &&
+    !String(rpcError.message || '').includes('join_circle_by_code')
+  ) {
+    if (String(rpcError.message || '').toLowerCase().includes('not found')) {
+      throw new Error(
+        `Kode undangan "${cleanCode}" tidak ditemukan. Periksa kembali kode circle-mu.`
+      );
+    }
+    throw rpcError;
+  } else {
+    const { data: circleRow, error: circleLookupError } = await supabase
+      .from('circles')
+      .select('*')
+      .eq('invite_code', cleanCode)
+      .maybeSingle();
 
-  const circle = mapCircleRow(rpcData.circle);
-  const currentMember = mapMemberRow(rpcData.member);
-  const session = mapSessionRow(rpcData.session);
+    if (circleLookupError) throw circleLookupError;
+    if (!circleRow) {
+      throw new Error(
+        `Kode undangan "${cleanCode}" tidak ditemukan. Periksa kembali kode circle-mu.`
+      );
+    }
+
+    circle = mapCircleRow(circleRow);
+
+    // Cek apakah user.id sudah terdaftar di `members` untuk circle_id ini
+    const { data: existingMember, error: existingMemberError } = await supabase
+      .from('members')
+      .select('*')
+      .eq('circle_id', circleRow.id)
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (existingMemberError) throw existingMemberError;
+
+    if (existingMember) {
+      currentMember = mapMemberRow(existingMember);
+    } else {
+      const { data: insertedMember, error: insertMemberError } = await supabase
+        .from('members')
+        .insert({
+          circle_id: circleRow.id,
+          user_id: user.id,
+          nickname: cleanNick,
+          emoji,
+          color,
+          is_host: false,
+          is_demo: false,
+        })
+        .select()
+        .single();
+
+      if (insertMemberError) {
+        if (insertMemberError.code === '23505') {
+          const { data: retryMember, error: retryError } = await supabase
+            .from('members')
+            .select('*')
+            .eq('circle_id', circleRow.id)
+            .eq('user_id', user.id)
+            .single();
+          if (retryError) throw retryError;
+          currentMember = mapMemberRow(retryMember);
+        } else {
+          throw insertMemberError;
+        }
+      } else {
+        currentMember = mapMemberRow(insertedMember);
+      }
+    }
+
+    const { data: latestSessions, error: sessionQueryError } = await supabase
+      .from('sessions')
+      .select('*')
+      .eq('circle_id', circleRow.id)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (sessionQueryError) throw sessionQueryError;
+    let sessionRow = Array.isArray(latestSessions)
+      ? latestSessions[0]
+      : latestSessions;
+
+    if (!sessionRow) {
+      const { data: createdSession, error: createSessionError } = await supabase
+        .from('sessions')
+        .insert({
+          circle_id: circleRow.id,
+          status: 'lobby',
+          started_by: circleRow.created_by,
+        })
+        .select()
+        .single();
+      if (createSessionError) throw createSessionError;
+      sessionRow = createdSession;
+    }
+
+    session = mapSessionRow(sessionRow);
+  }
+
+  // Pastikan data member yang sudah ada terambil jika RPC belum mengembalikannya
+  if (!currentMember) {
+    const { data: existingMember, error: memberFetchError } = await supabase
+      .from('members')
+      .select('*')
+      .eq('circle_id', circle.id)
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (memberFetchError) throw memberFetchError;
+    if (existingMember) {
+      currentMember = mapMemberRow(existingMember);
+    }
+  }
 
   const members = await fetchCircleMembers(circle.id);
-  const questionRows = await seedSessionQuestions(session.id);
+  const questionRows = session?.id
+    ? await seedSessionQuestions(session.id)
+    : [];
 
   return {
     circle,
@@ -217,6 +366,8 @@ export async function joinCircleWithCode({
     questionMap: buildQuestionKeyMap(questionRows),
   };
 }
+
+export const joinCircleWithCode = joinCircle;
 
 export async function fetchCircleMembers(circleId) {
   if (!supabase || !circleId) return [];
