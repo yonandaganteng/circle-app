@@ -82,15 +82,27 @@ export default function Wrapped() {
     .replace(/[^A-Z0-9]/g, '')
     .slice(0, 6);
 
-  const shouldFetchByCode = Boolean(urlCode && isSupabaseMode);
-  const isCodeFetchDone = codeFetchState.code === urlCode;
-  const isLoadingCodeWrapped = shouldFetchByCode && !isCodeFetchDone;
+  const activeCircleCode = (
+    urlCode ||
+    circle?.invite_code ||
+    circle?.inviteCode ||
+    wrappedResults?.inviteCode ||
+    ''
+  )
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+
+  const shouldFetchByCode = Boolean(activeCircleCode && isSupabaseMode);
+  const isCodeFetchDone = codeFetchState.code === activeCircleCode;
+  const isLoadingCodeWrapped = Boolean(urlCode) && shouldFetchByCode && !isCodeFetchDone;
   const codeWrappedData =
     shouldFetchByCode && isCodeFetchDone ? codeFetchState.data : null;
   const codeLoadError =
     shouldFetchByCode && isCodeFetchDone ? codeFetchState.error : '';
 
-  // Load Wrapped directly from Supabase by ?code=...
+  // Load & live-sync Wrapped directly from Supabase using invite_code
   useEffect(() => {
     if (!shouldFetchByCode) {
       return undefined;
@@ -99,49 +111,44 @@ export default function Wrapped() {
     let active = true;
     let unsubscribeVotes = null;
 
-    fetchWrappedByInviteCode(urlCode)
-      .then((stats) => {
+    const syncLatestWrapped = async () => {
+      try {
+        const stats = await fetchWrappedByInviteCode(activeCircleCode);
         if (!active) return;
         setCodeFetchState({
-          code: urlCode,
+          code: activeCircleCode,
           data: stats,
           error: stats
             ? ''
-            : `Hasil Wrapped untuk kode "${urlCode}" belum ditemukan atau belum ada vote.`,
+            : `Hasil Wrapped untuk kode "${activeCircleCode}" belum ditemukan atau belum ada vote.`,
         });
-        if (stats?.sessionId) {
-          unsubscribeVotes = subscribeToSessionVotes(stats.sessionId, async () => {
-            try {
-              const refreshed = await fetchWrappedByInviteCode(urlCode);
-              if (active && refreshed) {
-                setCodeFetchState({
-                  code: urlCode,
-                  data: refreshed,
-                  error: '',
-                });
-              }
-            } catch {
-              // Ignore transient realtime sync error
-            }
+        if (stats?.sessionId && !unsubscribeVotes) {
+          unsubscribeVotes = subscribeToSessionVotes(stats.sessionId, () => {
+            syncLatestWrapped();
           });
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!active) return;
         console.error('[CIRCLE?!] Failed to load Wrapped by invite_code:', err);
         setCodeFetchState({
-          code: urlCode,
+          code: activeCircleCode,
           data: null,
           error:
             err?.message || 'Gagal memuat data Wrapped dari Supabase.',
         });
-      });
+      }
+    };
+
+    syncLatestWrapped();
+    // Polling fallback every 3s in case Supabase Realtime publication is disabled
+    const pollTimer = setInterval(syncLatestWrapped, 3000);
 
     return () => {
       active = false;
+      clearInterval(pollTimer);
       if (unsubscribeVotes) unsubscribeVotes();
     };
-  }, [shouldFetchByCode, urlCode]);
+  }, [shouldFetchByCode, activeCircleCode]);
 
   // Fallback support for legacy ?data= links when ?code= is not provided
   const legacySharedData = useMemo(() => {
@@ -175,16 +182,7 @@ export default function Wrapped() {
     refreshWrappedStats,
   ]);
 
-  const matchingLocalWrapped =
-    urlCode &&
-    wrappedResults &&
-    (wrappedResults.inviteCode || '').toUpperCase() === urlCode
-      ? wrappedResults
-      : null;
-
-  const rawResults = urlCode
-    ? codeWrappedData || matchingLocalWrapped
-    : legacySharedData || wrappedResults;
+  const rawResults = codeWrappedData || legacySharedData || wrappedResults;
 
   // Normalize member list so WrappedCard always receives all circle members
   const activeResults = useMemo(() => {
@@ -217,32 +215,64 @@ export default function Wrapped() {
     };
   }, [rawResults, members]);
 
-  // Compute completion progress per member (10 questions total) from sessionVotes
+  // Compute completion progress per member from all available vote & stats sources
   const memberProgressList = useMemo(() => {
-    const squad = Array.isArray(members) ? members : [];
-    const votesSource = Array.isArray(sessionVotes) ? sessionVotes : [];
+    const squad =
+      Array.isArray(members) && members.length > 0
+        ? members
+        : Array.isArray(activeResults?.members)
+          ? activeResults.members
+          : [];
+
+    const votesSource = Array.isArray(sessionVotes)
+      ? sessionVotes
+      : Array.isArray(activeResults?.votes)
+        ? activeResults.votes
+        : [];
 
     const questionsByMember = new Map();
     votesSource.forEach((v) => {
-      const voterId = v.voter_member_id || v.voterMemberId || v.member_id;
-      const qId = v.question_id || v.questionId;
-      if (!voterId || !qId) return;
+      const voterId =
+        v.voter_member_id ||
+        v.voterMemberId ||
+        v.voter_id ||
+        v.voterId ||
+        v.member_id ||
+        v.memberId;
+      const qId = v.question_id || v.questionId || v.round || v.index;
+      if (!voterId) return;
       if (!questionsByMember.has(voterId)) {
         questionsByMember.set(voterId, new Set());
       }
-      questionsByMember.get(voterId).add(String(qId));
+      questionsByMember
+        .get(voterId)
+        .add(qId != null ? String(qId) : `v_${questionsByMember.get(voterId).size}`);
     });
 
+    // Also check total votes submitted across the entire session (10 votes per member)
+    const totalVotesInResults =
+      activeResults?.totalVotes ||
+      activeResults?.voteCount ||
+      votesSource.length ||
+      0;
+    const expectedTotalVotes = squad.length * 10;
+    const allVotesCompleteGlobally =
+      squad.length > 0 && totalVotesInResults >= expectedTotalVotes;
+
     return squad.map((m) => {
-      const answeredCount = questionsByMember.get(m.id)?.size || 0;
-      const clampedCount = Math.min(answeredCount, 10);
+      const directCount =
+        m.votesCount ??
+        m.answeredCount ??
+        questionsByMember.get(m.id)?.size ??
+        0;
+      const resolvedCount = allVotesCompleteGlobally ? 10 : Math.min(directCount, 10);
       return {
         ...m,
-        answeredCount: clampedCount,
-        isDone: clampedCount >= 10,
+        answeredCount: resolvedCount,
+        isDone: resolvedCount >= 10,
       };
     });
-  }, [members, sessionVotes]);
+  }, [members, sessionVotes, activeResults]);
 
   const completedCount = memberProgressList.filter((m) => m.isDone).length;
   const totalSquadCount = memberProgressList.length;
@@ -250,6 +280,7 @@ export default function Wrapped() {
   const isHost = Boolean(
     currentMember?.is_host ||
       currentMember?.isHost ||
+      currentMember?.role === 'host' ||
       (circle?.created_by &&
         (currentMember?.user_id === circle.created_by ||
           currentMember?.userId === circle.created_by)) ||
@@ -367,25 +398,25 @@ export default function Wrapped() {
           </ul>
         </section>
 
-        {isHost ? (
-          <section className="space-y-2 text-center">
-            <button
-              type="button"
-              onClick={() => setForceRevealed(true)}
-              className="brutal-btn w-full py-3 px-4 bg-card-dark hover:bg-[#362C4B] text-off-white font-display font-bold text-xs rounded-2xl flex items-center justify-center gap-2"
-            >
-              <Eye className="w-4 h-4 text-accent-yellow stroke-[2.5]" />
-              <span>Reveal Result Now (Skip Waiting)</span>
-            </button>
-            <p className="text-[11px] text-off-white/55">
-              Host control: unlock early if someone went AFK.
-            </p>
-          </section>
-        ) : (
-          <p className="text-center text-xs text-off-white/60">
-            Tell your friends to hurry up — results will appear automatically!
+        <section className="space-y-2 text-center">
+          <button
+            type="button"
+            onClick={() => setForceRevealed(true)}
+            className="brutal-btn w-full py-3 px-4 bg-card-dark hover:bg-[#362C4B] text-off-white font-display font-bold text-xs rounded-2xl flex items-center justify-center gap-2"
+          >
+            <Eye className="w-4 h-4 text-accent-yellow stroke-[2.5]" />
+            <span>
+              {isHost
+                ? 'Reveal Result Now (Skip Waiting)'
+                : 'View Current Result Anyway'}
+            </span>
+          </button>
+          <p className="text-[11px] text-off-white/55">
+            {isHost
+              ? 'Host control: unlock early if someone went AFK.'
+              : 'Waiting for everyone to finish — or tap above to peek early.'}
           </p>
-        )}
+        </section>
       </main>
     );
   }
