@@ -20,6 +20,10 @@ import {
   decodeWrappedSharePayload,
   useCircle,
 } from '../context/CircleContext';
+import {
+  fetchWrappedByInviteCode,
+  subscribeToSessionVotes,
+} from '../services/voteService';
 
 function dataUrlToPngFile(dataUrl, filename) {
   const [header, base64] = dataUrl.split(',');
@@ -51,7 +55,6 @@ export default function Wrapped() {
     persistenceMode,
     isRestoringSession,
     wrappedResults,
-    shareUrl,
     startQuiz,
     refreshWrappedStats,
   } = useCircle();
@@ -59,21 +62,95 @@ export default function Wrapped() {
   const [exportAction, setExportAction] = useState(null);
   const isExporting = exportAction !== null;
   const [toast, setToast] = useState('');
+  const [codeFetchState, setCodeFetchState] = useState({
+    code: '',
+    data: null,
+    error: '',
+  });
   const hasCelebratedRef = useRef(false);
 
-  // Support opening a shared Wrapped link directly via ?data=...
-  const sharedData = useMemo(() => {
+  const urlCode = (searchParams.get('code') || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+
+  const shouldFetchByCode = Boolean(urlCode && isSupabaseMode);
+  const isCodeFetchDone = codeFetchState.code === urlCode;
+  const isLoadingCodeWrapped = shouldFetchByCode && !isCodeFetchDone;
+  const codeWrappedData =
+    shouldFetchByCode && isCodeFetchDone ? codeFetchState.data : null;
+  const codeLoadError =
+    shouldFetchByCode && isCodeFetchDone ? codeFetchState.error : '';
+
+  // Load Wrapped directly from Supabase by ?code=...
+  useEffect(() => {
+    if (!shouldFetchByCode) {
+      return undefined;
+    }
+
+    let active = true;
+    let unsubscribeVotes = null;
+
+    fetchWrappedByInviteCode(urlCode)
+      .then((stats) => {
+        if (!active) return;
+        setCodeFetchState({
+          code: urlCode,
+          data: stats,
+          error: stats
+            ? ''
+            : `Hasil Wrapped untuk kode "${urlCode}" belum ditemukan atau belum ada vote.`,
+        });
+        if (stats?.sessionId) {
+          unsubscribeVotes = subscribeToSessionVotes(stats.sessionId, async () => {
+            try {
+              const refreshed = await fetchWrappedByInviteCode(urlCode);
+              if (active && refreshed) {
+                setCodeFetchState({
+                  code: urlCode,
+                  data: refreshed,
+                  error: '',
+                });
+              }
+            } catch {
+              // Ignore transient realtime sync error
+            }
+          });
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.error('[CIRCLE?!] Failed to load Wrapped by invite_code:', err);
+        setCodeFetchState({
+          code: urlCode,
+          data: null,
+          error:
+            err?.message || 'Gagal memuat data Wrapped dari Supabase.',
+        });
+      });
+
+    return () => {
+      active = false;
+      if (unsubscribeVotes) unsubscribeVotes();
+    };
+  }, [shouldFetchByCode, urlCode]);
+
+  // Fallback support for legacy ?data= links when ?code= is not provided
+  const legacySharedData = useMemo(() => {
+    if (urlCode) return null;
     const token = searchParams.get('data');
     if (!token) return null;
     const decoded = decodeWrappedSharePayload(token);
     if (!decoded) return null;
     return computeWrappedResults(decoded.circle, decoded.members, decoded.votes);
-  }, [searchParams]);
+  }, [urlCode, searchParams]);
 
-  // Keep multiplayer Wrapped results synced with PostgreSQL RPC get_wrapped_stats()
+  // Keep active user's multiplayer Wrapped results synced with PostgreSQL RPC get_wrapped_stats()
   useEffect(() => {
     if (
-      sharedData ||
+      urlCode ||
+      legacySharedData ||
       !isSupabaseMode ||
       persistenceMode !== 'supabase' ||
       !session?.id
@@ -82,7 +159,8 @@ export default function Wrapped() {
     }
     refreshWrappedStats();
   }, [
-    sharedData,
+    urlCode,
+    legacySharedData,
     isSupabaseMode,
     persistenceMode,
     session?.id,
@@ -90,7 +168,16 @@ export default function Wrapped() {
     refreshWrappedStats,
   ]);
 
-  const activeResults = sharedData || wrappedResults;
+  const matchingLocalWrapped =
+    urlCode &&
+    wrappedResults &&
+    (wrappedResults.inviteCode || '').toUpperCase() === urlCode
+      ? wrappedResults
+      : null;
+
+  const activeResults = urlCode
+    ? codeWrappedData || matchingLocalWrapped
+    : legacySharedData || wrappedResults;
 
   useEffect(() => {
     if (!activeResults || hasCelebratedRef.current) return;
@@ -120,7 +207,7 @@ export default function Wrapped() {
     }, 2400);
   };
 
-  if (isRestoringSession && !activeResults) {
+  if ((isRestoringSession || isLoadingCodeWrapped) && !activeResults) {
     return (
       <main className="w-full max-w-md mx-auto px-4 pt-12 pb-12">
         <div className="brutal-card p-6 text-center space-y-3">
@@ -144,18 +231,20 @@ export default function Wrapped() {
             NO WRAPPED YET
           </StickerBadge>
           <h1 className="font-display font-extrabold text-2xl text-off-white">
-            Finish a Chaos Quiz first!
+            {urlCode ? `Circle #${urlCode}` : 'Finish a Chaos Quiz first!'}
           </h1>
           <p className="text-sm text-off-white/75">
-            Create or join a circle and vote through all 10 questions to unlock your
-            9:16 Wrapped Story Card.
+            {codeLoadError ||
+              'Create or join a circle and vote through all 10 questions to unlock your 9:16 Wrapped Story Card.'}
           </p>
           <button
             type="button"
-            onClick={() => navigate('/start')}
+            onClick={() =>
+              navigate(urlCode ? `/start?code=${urlCode}` : '/start')
+            }
             className="brutal-btn w-full py-3 bg-accent-lime text-black font-display font-extrabold rounded-2xl"
           >
-            Start Your Circle
+            {urlCode ? `Join Circle ${urlCode}` : 'Start Your Circle'}
           </button>
         </div>
       </main>
@@ -255,15 +344,30 @@ export default function Wrapped() {
   };
 
   const handleCopyShareLink = async () => {
-    const urlToCopy = sharedData ? window.location.href : shareUrl;
-    if (!urlToCopy) return;
+    const activeInviteCode = (
+      activeResults?.inviteCode ||
+      circle?.invite_code ||
+      circle?.inviteCode ||
+      urlCode ||
+      ''
+    )
+      .trim()
+      .toUpperCase();
+    const activeCircleName =
+      activeResults?.circleName || circle?.name || 'Circle Kita';
+
+    const shareTargetUrl = activeInviteCode
+      ? `${window.location.origin}/wrapped?code=${activeInviteCode}`
+      : window.location.href;
+    const shareMessage = `Cek hasil CIRCLE?! Wrapped untuk "${activeCircleName}"! 🔥\n${shareTargetUrl}`;
+
     try {
-      await navigator.clipboard.writeText(urlToCopy);
-      showToast('Share link copied!');
+      await navigator.clipboard.writeText(shareMessage);
+      showToast('Share link copied for WhatsApp!');
     } catch {
       try {
         const textarea = document.createElement('textarea');
-        textarea.value = urlToCopy;
+        textarea.value = shareMessage;
         textarea.setAttribute('readonly', '');
         textarea.style.position = 'fixed';
         textarea.style.opacity = '0';
@@ -271,7 +375,7 @@ export default function Wrapped() {
         textarea.select();
         document.execCommand('copy');
         document.body.removeChild(textarea);
-        showToast('Share link copied!');
+        showToast('Share link copied for WhatsApp!');
       } catch {
         showToast('Could not copy link');
       }
@@ -363,7 +467,11 @@ export default function Wrapped() {
       </section>
 
       {/* Replay / Back Navigation */}
-      {circle && !sharedData && (
+      {circle &&
+        !legacySharedData &&
+        (!urlCode ||
+          (circle.invite_code || circle.inviteCode || '').toUpperCase() ===
+            urlCode) && (
         <section className="grid grid-cols-2 gap-3">
           <button
             type="button"

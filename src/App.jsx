@@ -32,7 +32,11 @@ function InviteCodeRedirector() {
 
   useEffect(() => {
     const cleanCode = getNormalizedCodeFromSearch(location.search);
-    if (cleanCode && location.pathname !== '/start') {
+    if (
+      cleanCode &&
+      location.pathname !== '/start' &&
+      location.pathname !== '/wrapped'
+    ) {
       navigate(`/start?code=${encodeURIComponent(cleanCode)}`, { replace: true });
     }
   }, [location.pathname, location.search, navigate]);

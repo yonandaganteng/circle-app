@@ -502,6 +502,49 @@ begin
 end;
 $$;
 
+-- Public-safe Wrapped lookup by 6-char invite code for shared /wrapped?code=... links
+create or replace function public.get_wrapped_by_invite_code(p_invite_code text)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  v_code text := upper(trim(coalesce(p_invite_code, '')));
+  v_circle public.circles%rowtype;
+  v_session public.sessions%rowtype;
+begin
+  if char_length(v_code) <> 6 then
+    return null;
+  end if;
+
+  select *
+    into v_circle
+    from public.circles
+   where invite_code = v_code
+   limit 1;
+
+  if not found then
+    return null;
+  end if;
+
+  -- Prefer the most recent completed session, or fall back to latest session
+  select *
+    into v_session
+    from public.sessions
+   where circle_id = v_circle.id
+   order by (status = 'completed') desc, created_at desc
+   limit 1;
+
+  if not found then
+    return null;
+  end if;
+
+  return public.get_wrapped_stats(v_session.id);
+end;
+$$;
+
 -- -----------------------------------------------------------------------------
 -- 4. ROW LEVEL SECURITY (RLS) POLICIES FOR ANONYMOUS AUTH (auth.uid())
 -- -----------------------------------------------------------------------------

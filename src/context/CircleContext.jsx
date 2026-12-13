@@ -295,31 +295,6 @@ export function computeWrappedResults(circle, members, votes) {
   };
 }
 
-export function encodeWrappedSharePayload(circle, members, votes) {
-  try {
-    const compact = {
-      n: circle.name,
-      c: circle.inviteCode,
-      m: members.map((m) => ({
-        i: m.id,
-        k: m.nickname,
-        e: m.emoji,
-        o: m.color,
-      })),
-      v: votes,
-    };
-    const json = JSON.stringify(compact);
-    const bytes = new TextEncoder().encode(json);
-    let binary = '';
-    bytes.forEach((b) => {
-      binary += String.fromCharCode(b);
-    });
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  } catch {
-    return '';
-  }
-}
-
 export function decodeWrappedSharePayload(token) {
   try {
     if (!token) return null;
@@ -1215,11 +1190,11 @@ export function CircleProvider({ children }) {
   ]);
 
   const shareUrl = useMemo(() => {
-    if (!state.circle || !state.members.length) return '';
-    const token = encodeWrappedSharePayload(state.circle, state.members, state.votes);
+    const code = state.circle?.invite_code || state.circle?.inviteCode;
+    if (!code) return '';
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    return `${origin}/wrapped?data=${token}`;
-  }, [state.circle, state.members, state.votes]);
+    return `${origin}/wrapped?code=${code}`;
+  }, [state.circle]);
 
   const value = {
     ...state,
