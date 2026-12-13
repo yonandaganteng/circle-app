@@ -41,10 +41,10 @@ export default function GameRoom() {
     sessionVotes,
     isSupabaseMode,
     persistenceMode,
+    supabaseError,
     isRestoringSession,
     castVote,
     completeQuiz,
-    ensureDemoSquad,
   } = useCircle();
 
   const sessionKey = session?.id || circle?.id || '';
@@ -86,18 +86,6 @@ export default function GameRoom() {
     }
   }, [sessionKey, currentIndex]);
 
-  // Ensure solo testers in dev/local demo mode never end up with < 2 people inside /play
-  useEffect(() => {
-    if (
-      !isRestoringSession &&
-      circle &&
-      members.length < 2 &&
-      (import.meta.env.DEV || persistenceMode === 'local')
-    ) {
-      ensureDemoSquad();
-    }
-  }, [isRestoringSession, circle, members.length, persistenceMode, ensureDemoSquad]);
-
   if (isRestoringSession && !circle) {
     return (
       <main className="w-full max-w-md mx-auto px-4 pt-12 pb-12">
@@ -136,12 +124,7 @@ export default function GameRoom() {
     );
   }
 
-  if (
-    !import.meta.env.DEV &&
-    isSupabaseMode &&
-    persistenceMode === 'supabase' &&
-    members.length < 2
-  ) {
+  if (!isRestoringSession && members.length < 2) {
     return (
       <main className="w-full max-w-md mx-auto px-4 pt-8 pb-12">
         <div className="brutal-card p-6 text-center space-y-4">
@@ -226,6 +209,15 @@ export default function GameRoom() {
 
   return (
     <main className="w-full max-w-md mx-auto px-4 pt-3 pb-12 space-y-5">
+      {supabaseError && (
+        <div className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3 text-xs font-semibold text-off-white leading-relaxed">
+          <span className="font-display font-extrabold uppercase tracking-wider text-accent-coral mr-1.5">
+            Supabase Error:
+          </span>
+          {supabaseError}
+        </div>
+      )}
+
       {/* Top Progress Header */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">

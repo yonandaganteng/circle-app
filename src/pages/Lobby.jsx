@@ -26,7 +26,9 @@ export default function Lobby() {
     quizStatus,
     isSupabaseMode,
     persistenceMode,
+    supabaseError,
     isRestoringSession,
+    refreshMembers,
     addDemoFriend,
     removeMember,
     startQuiz,
@@ -39,6 +41,13 @@ export default function Lobby() {
     session?.status === 'active' ||
     session?.status === 'in_progress' ||
     quizStatus === 'in_progress';
+
+  // Fetch ulang daftar anggota dari tabel `members` Supabase setiap kali Lobby dibuka
+  useEffect(() => {
+    if (isSupabaseMode && persistenceMode === 'supabase' && circle?.id) {
+      refreshMembers();
+    }
+  }, [isSupabaseMode, persistenceMode, circle?.id, refreshMembers]);
 
   // Auto-navigate joined members into GameRoom when host starts session via Realtime
   useEffect(() => {
@@ -157,6 +166,16 @@ export default function Lobby() {
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 bg-accent-lime text-black font-display font-extrabold text-xs uppercase tracking-wider border-2 border-black rounded-xl shadow-brutal flex items-center gap-2 animate-pop-in">
           <Check className="w-4 h-4 stroke-[3]" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Supabase Error Alert */}
+      {supabaseError && (
+        <div className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3.5 text-xs font-semibold leading-relaxed animate-pop-in">
+          <p className="font-display font-extrabold uppercase tracking-wider text-[11px] text-accent-coral mb-0.5">
+            Supabase Sync Error
+          </p>
+          <p className="text-off-white">{supabaseError}</p>
         </div>
       )}
 

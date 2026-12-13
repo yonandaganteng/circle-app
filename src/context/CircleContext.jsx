@@ -10,13 +10,13 @@ import {
   AVATAR_PALETTE,
   DEMO_FRIENDS,
   MOCK_QUESTIONS,
-  PRESET_CIRCLES,
 } from '../data/mockQuestions';
 import {
   addDemoMemberToCircle,
   buildQuestionKeyMap,
   createCircleWithSession,
   createNewSessionForCircle,
+  fetchCircleMembers,
   fetchCircleSnapshot,
   joinCircleWithCode,
   removeCircleMember,
@@ -27,6 +27,7 @@ import {
 import {
   ensureAnonymousAuth,
   isSupabaseConfigured,
+  supabaseConfigError,
 } from '../services/supabase';
 import {
   fetchSessionVotes,
@@ -52,7 +53,7 @@ const initialState = {
   sessionVotes: [], // All votes in active Supabase session
   rpcWrappedResults: null,
   quizStatus: 'idle', // 'idle' | 'in_progress' | 'completed'
-  persistenceMode: 'local', // 'local' | 'supabase'
+  persistenceMode: isSupabaseConfigured ? 'supabase' : 'local', // 'local' | 'supabase'
 };
 
 const CircleContext = createContext(null);
@@ -74,6 +75,19 @@ function isSessionStatusCheckError(err) {
   );
 }
 
+function formatSupabaseError(
+  err,
+  fallback = 'Terjadi kesalahan koneksi ke Supabase.'
+) {
+  if (!err) return fallback;
+  const baseMsg = err.message || (typeof err === 'string' ? err : fallback);
+  const parts = [baseMsg];
+  if (err.code) parts.push(`[${err.code}]`);
+  if (err.details) parts.push(err.details);
+  if (err.hint) parts.push(`Hint: ${err.hint}`);
+  return parts.join(' — ');
+}
+
 function readSavedActiveSession() {
   try {
     const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
@@ -90,6 +104,16 @@ function loadInitialState() {
     const raw = sessionStorage.getItem(STATE_STORAGE_KEY);
     if (!raw) return initialState;
     const parsed = JSON.parse(raw);
+    if (isSupabaseConfigured && parsed?.persistenceMode !== 'supabase') {
+      sessionStorage.removeItem(STATE_STORAGE_KEY);
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return initialState;
+    }
+    if (!isSupabaseConfigured && parsed?.persistenceMode === 'supabase') {
+      sessionStorage.removeItem(STATE_STORAGE_KEY);
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return initialState;
+    }
     return { ...initialState, ...parsed };
   } catch {
     return initialState;
@@ -317,8 +341,14 @@ function deriveMyVotesFromRows(rows, currentMemberId, questionMap) {
 export function CircleProvider({ children }) {
   const [state, setState] = useState(loadInitialState);
 
-  const [isSupabaseMode, setIsSupabaseMode] = useState(isSupabaseConfigured);
+  // Demo mode is ONLY allowed when VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY is empty
+  const isSupabaseMode = isSupabaseConfigured;
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [supabaseError, setSupabaseError] = useState(() =>
+    supabaseConfigError
+      ? formatSupabaseError(supabaseConfigError, 'Konfigurasi Supabase tidak valid.')
+      : ''
+  );
   const [isRestoringSession, setIsRestoringSession] = useState(() => {
     if (!isSupabaseConfigured) return false;
     const savedState = loadInitialState();
@@ -355,14 +385,13 @@ export function CircleProvider({ children }) {
     }
   }, [state]);
 
-  // Initialize Supabase Anonymous Auth on mount, or fall back cleanly to local demo mode
+  // Initialize Supabase Anonymous Auth on mount (never silently falls back to demo mode on errors)
   useEffect(() => {
     let active = true;
 
     async function bootstrapAuthAndSession() {
       if (!isSupabaseConfigured) {
         if (active) {
-          setIsSupabaseMode(false);
           setAuthReady(true);
           setIsRestoringSession(false);
         }
@@ -372,12 +401,13 @@ export function CircleProvider({ children }) {
       try {
         const { user, error } = await ensureAnonymousAuth();
         if (error || !user) {
-          console.warn(
-            '[CIRCLE?!] Supabase Anonymous Auth unavailable, falling back to local demo mode:',
-            error?.message || 'No auth user'
+          const authMessage = formatSupabaseError(
+            error,
+            'Supabase Anonymous Auth gagal. Pastikan Anonymous Sign-Ins aktif di Supabase.'
           );
+          console.error('[CIRCLE?!] Supabase Anonymous Auth error:', authMessage);
           if (active) {
-            setIsSupabaseMode(false);
+            setSupabaseError(authMessage);
             setAuthReady(true);
             setIsRestoringSession(false);
           }
@@ -385,7 +415,7 @@ export function CircleProvider({ children }) {
         }
 
         if (!active) return;
-        setIsSupabaseMode(true);
+        setSupabaseError('');
         setAuthReady(true);
 
         setState((prev) => ({
@@ -398,12 +428,9 @@ export function CircleProvider({ children }) {
         const restoreSessionId = state.session?.id || savedActive?.sessionId;
         const restoreMemberId = state.currentUserId || savedActive?.memberId;
         const restoreNickname = state.nickname || savedActive?.nickname || '';
-        const shouldRestoreSupabase =
-          Boolean(restoreCircleId) &&
-          (state.persistenceMode === 'supabase' || !state.circle?.id);
 
         // Rehydrate active Supabase circle snapshot if user refreshed page
-        if (shouldRestoreSupabase) {
+        if (restoreCircleId) {
           const snapshot = await fetchCircleSnapshot(
             restoreCircleId,
             restoreSessionId
@@ -451,12 +478,13 @@ export function CircleProvider({ children }) {
           }
         }
       } catch (err) {
-        console.warn(
-          '[CIRCLE?!] Supabase bootstrap failed, falling back to local demo mode:',
-          err?.message || err
+        const errMessage = formatSupabaseError(
+          err,
+          'Gagal menghubungkan ke Supabase.'
         );
+        console.error('[CIRCLE?!] Supabase bootstrap error:', errMessage);
         if (active) {
-          setIsSupabaseMode(false);
+          setSupabaseError(errMessage);
           setAuthReady(true);
         }
       } finally {
@@ -476,12 +504,23 @@ export function CircleProvider({ children }) {
 
   // Subscribe to Realtime `members` & `sessions` updates in Lobby / Game Room
   useEffect(() => {
-    if (!isSupabaseMode || state.persistenceMode !== 'supabase' || !state.circle?.id) {
+    if (!isSupabaseMode || !state.circle?.id) {
       return undefined;
     }
 
     const unsubscribe = subscribeToCircleMembers(state.circle.id, {
+      onMemberInsert: (newMember) => {
+        if (!newMember?.id) return;
+        setState((prev) => {
+          if (prev.members.some((m) => m.id === newMember.id)) return prev;
+          return {
+            ...prev,
+            members: [...prev.members, newMember],
+          };
+        });
+      },
       onMembersSync: (latestMembers) => {
+        setSupabaseError('');
         setState((prev) => ({
           ...prev,
           members: latestMembers,
@@ -507,12 +546,17 @@ export function CircleProvider({ children }) {
           };
         });
       },
+      onSyncError: (err) => {
+        setSupabaseError(
+          formatSupabaseError(err, 'Gagal sinkronisasi data circle via Supabase.')
+        );
+      },
     });
 
     return () => {
       unsubscribe();
     };
-  }, [isSupabaseMode, state.persistenceMode, state.circle?.id]);
+  }, [isSupabaseMode, state.circle?.id]);
 
   const hasQuestionMap = Object.keys(state.questionMap || {}).length > 0;
 
@@ -599,11 +643,38 @@ export function CircleProvider({ children }) {
     if (state.authUserId) return state.authUserId;
     const { user, error } = await ensureAnonymousAuth();
     if (error || !user) {
-      throw new Error(error?.message || 'Failed to sign in anonymously');
+      const authMessage = formatSupabaseError(
+        error,
+        'Gagal signInAnonymously ke Supabase. Pastikan Anonymous Auth aktif.'
+      );
+      setSupabaseError(authMessage);
+      throw new Error(authMessage);
     }
+    setSupabaseError('');
     setState((prev) => ({ ...prev, authUserId: user.id }));
     return user.id;
   }, [isSupabaseMode, state.authUserId]);
+
+  const refreshMembers = useCallback(async () => {
+    if (!isSupabaseMode || !state.circle?.id) return [];
+    try {
+      const latestMembers = await fetchCircleMembers(state.circle.id);
+      setSupabaseError('');
+      setState((prev) => ({
+        ...prev,
+        members: latestMembers,
+      }));
+      return latestMembers;
+    } catch (err) {
+      const errMessage = formatSupabaseError(
+        err,
+        'Gagal mengambil daftar anggota dari Supabase.'
+      );
+      setSupabaseError(errMessage);
+      console.error('[CIRCLE?!] fetchCircleMembers error:', errMessage);
+      return [];
+    }
+  }, [isSupabaseMode, state.circle?.id]);
 
   const createCircle = async ({ circleName, nickname, inviteCode }) => {
     const cleanName = circleName.trim() || 'Anak Nongkrong';
@@ -614,6 +685,7 @@ export function CircleProvider({ children }) {
 
     if (isSupabaseMode) {
       try {
+        setSupabaseError('');
         const uid = await ensureAuthUserId();
         let attemptCode = initialCode;
         let created = null;
@@ -653,12 +725,17 @@ export function CircleProvider({ children }) {
 
         return created.circle;
       } catch (err) {
-        console.warn('[CIRCLE?!] Supabase createCircle error:', err?.message);
-        throw err;
+        const errMessage = formatSupabaseError(
+          err,
+          'Gagal membuat circle di Supabase.'
+        );
+        console.error('[CIRCLE?!] Supabase createCircle error:', errMessage);
+        setSupabaseError(errMessage);
+        throw new Error(errMessage);
       }
     }
 
-    // Local Demo Mode Fallback
+    // Local Demo Mode (only active when Supabase env vars are empty)
     const userId = makeId('usr');
     const hostMember = {
       id: userId,
@@ -694,43 +771,54 @@ export function CircleProvider({ children }) {
     const cleanNick = nickname.trim() || 'New Bestie';
 
     if (isSupabaseMode) {
-      const uid = await ensureAuthUserId();
-      const joined = await joinCircleWithCode({
-        inviteCode: code,
-        nickname: cleanNick,
-        userId: uid,
-        emoji: '⚡',
-        color: AVATAR_PALETTE[Math.floor(Math.random() * AVATAR_PALETTE.length)],
-      });
+      try {
+        setSupabaseError('');
+        const uid = await ensureAuthUserId();
+        const joined = await joinCircleWithCode({
+          inviteCode: code,
+          nickname: cleanNick,
+          userId: uid,
+          emoji: '⚡',
+          color: AVATAR_PALETTE[Math.floor(Math.random() * AVATAR_PALETTE.length)],
+        });
 
-      const sessionVotes = joined.session?.id
-        ? await fetchSessionVotes(joined.session.id)
-        : [];
-      const myVotes = deriveMyVotesFromRows(
-        sessionVotes,
-        joined.currentMember.id,
-        joined.questionMap
-      );
+        const sessionVotes = joined.session?.id
+          ? await fetchSessionVotes(joined.session.id)
+          : [];
+        const myVotes = deriveMyVotesFromRows(
+          sessionVotes,
+          joined.currentMember.id,
+          joined.questionMap
+        );
 
-      setState({
-        circle: joined.circle,
-        currentUserId: joined.currentMember.id,
-        nickname: joined.currentMember.nickname || cleanNick,
-        authUserId: uid,
-        members: joined.members,
-        session: joined.session,
-        questionMap: joined.questionMap,
-        votes: myVotes,
-        sessionVotes,
-        rpcWrappedResults: null,
-        quizStatus: mapSessionStatusToQuizStatus(joined.session?.status),
-        persistenceMode: 'supabase',
-      });
+        setState({
+          circle: joined.circle,
+          currentUserId: joined.currentMember.id,
+          nickname: joined.currentMember.nickname || cleanNick,
+          authUserId: uid,
+          members: joined.members,
+          session: joined.session,
+          questionMap: joined.questionMap,
+          votes: myVotes,
+          sessionVotes,
+          rpcWrappedResults: null,
+          quizStatus: mapSessionStatusToQuizStatus(joined.session?.status),
+          persistenceMode: 'supabase',
+        });
 
-      return joined.circle;
+        return joined.circle;
+      } catch (err) {
+        const errMessage = formatSupabaseError(
+          err,
+          'Gagal bergabung ke circle di Supabase.'
+        );
+        console.error('[CIRCLE?!] Supabase joinCircle error:', errMessage);
+        setSupabaseError(errMessage);
+        throw new Error(errMessage);
+      }
     }
 
-    // Local Demo Mode Fallback
+    // Local Demo Mode (only active when Supabase env vars are empty; zero auto demo friends)
     const userId = makeId('usr');
 
     if (
@@ -767,33 +855,21 @@ export function CircleProvider({ children }) {
       return state.circle;
     }
 
-    const preset = PRESET_CIRCLES[code];
-    const baseMembers = preset
-      ? preset.members.map((m) => ({ ...m }))
-      : DEMO_FRIENDS.slice(0, 3).map((friend, idx) => ({
-          id: makeId('demo'),
-          nickname: friend.nickname,
-          emoji: friend.emoji,
-          color: AVATAR_PALETTE[idx % AVATAR_PALETTE.length],
-          isHost: idx === 0,
-          isDemo: true,
-        }));
-
     const joinedUser = {
       id: userId,
       nickname: cleanNick,
       emoji: '⚡',
-      color: getNextColor(baseMembers),
+      color: AVATAR_PALETTE[0],
       isHost: false,
       isDemo: false,
     };
 
     const circle = {
       id: makeId('cir'),
-      name: preset ? preset.name : `Squad ${code}`,
+      name: `Squad ${code}`,
       inviteCode: code,
       createdAt: new Date().toISOString(),
-      createdBy: baseMembers[0]?.id || userId,
+      createdBy: userId,
     };
 
     setState({
@@ -801,7 +877,7 @@ export function CircleProvider({ children }) {
       circle,
       currentUserId: userId,
       nickname: cleanNick,
-      members: [...baseMembers, joinedUser],
+      members: [joinedUser],
       persistenceMode: 'local',
     });
 
@@ -852,63 +928,6 @@ export function CircleProvider({ children }) {
     setState((prev) => ({
       ...prev,
       members: [...prev.members, newFriend],
-    }));
-  };
-
-  const ensureDemoSquad = async () => {
-    if (!state.circle || state.members.length >= 3) return;
-    const needed = 3 - state.members.length;
-    const existingNames = new Set(
-      state.members.map((m) => m.nickname.toLowerCase())
-    );
-    const additions = [];
-    let poolIdx = 0;
-
-    while (additions.length < needed && poolIdx < DEMO_FRIENDS.length) {
-      const candidate = DEMO_FRIENDS[poolIdx];
-      poolIdx += 1;
-      if (!existingNames.has(candidate.nickname.toLowerCase())) {
-        existingNames.add(candidate.nickname.toLowerCase());
-        additions.push({
-          nickname: candidate.nickname,
-          emoji: candidate.emoji,
-          color:
-            AVATAR_PALETTE[(state.members.length + additions.length) % AVATAR_PALETTE.length],
-        });
-      }
-    }
-
-    if (isSupabaseMode && state.persistenceMode === 'supabase') {
-      const createdMembers = [];
-      for (const item of additions) {
-        const inserted = await addDemoMemberToCircle({
-          circleId: state.circle.id,
-          ...item,
-        });
-        if (inserted) createdMembers.push(inserted);
-      }
-      setState((prev) => {
-        const seen = new Set(prev.members.map((m) => m.id));
-        const uniqueNew = createdMembers.filter((m) => !seen.has(m.id));
-        return {
-          ...prev,
-          members: [...prev.members, ...uniqueNew],
-        };
-      });
-      return;
-    }
-
-    setState((prev) => ({
-      ...prev,
-      members: [
-        ...prev.members,
-        ...additions.map((a) => ({
-          id: makeId('demo'),
-          ...a,
-          isHost: false,
-          isDemo: true,
-        })),
-      ],
     }));
   };
 
@@ -1181,13 +1200,14 @@ export function CircleProvider({ children }) {
     sessionId: state.session?.id || null,
     isSupabaseMode,
     authReady,
+    supabaseError,
     isRestoringSession,
     wrappedResults,
     shareUrl,
     createCircle,
     joinCircle,
+    refreshMembers,
     addDemoFriend,
-    ensureDemoSquad,
     removeMember,
     startQuiz,
     castVote,

@@ -1,18 +1,16 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-const hasPlaceholderValues =
-  !supabaseUrl ||
-  !supabaseAnonKey ||
-  supabaseUrl.includes('your-project-id') ||
-  supabaseAnonKey.includes('your-supabase-anon-key');
+export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
-export const isSupabaseConfigured = !hasPlaceholderValues;
+let supabaseClient = null;
+let supabaseInitError = null;
 
-export const supabase = isSupabaseConfigured
-  ? createClient(supabaseUrl, supabaseAnonKey, {
+if (isSupabaseConfigured) {
+  try {
+    supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -23,43 +21,90 @@ export const supabase = isSupabaseConfigured
           eventsPerSecond: 10,
         },
       },
-    })
-  : null;
+    });
+  } catch (err) {
+    supabaseInitError = err;
+  }
+}
+
+export const supabase = supabaseClient;
+export const supabaseConfigError = supabaseInitError;
+
+let inFlightAnonymousAuth = null;
 
 /**
  * Ensures the browser has a valid Supabase Anonymous Auth session (auth.uid()).
- * Falls back cleanly when Supabase env keys are not configured.
+ * Only returns null without error when Supabase env vars are genuinely empty.
  */
 export async function ensureAnonymousAuth() {
-  if (!supabase) {
+  if (!isSupabaseConfigured) {
     return { user: null, session: null, error: null };
   }
 
-  const { data: sessionData, error: sessionError } =
-    await supabase.auth.getSession();
-
-  if (sessionError) {
-    return { user: null, session: null, error: sessionError };
-  }
-
-  if (sessionData?.session?.user) {
+  if (supabaseInitError || !supabase) {
     return {
-      user: sessionData.session.user,
-      session: sessionData.session,
-      error: null,
+      user: null,
+      session: null,
+      error:
+        supabaseInitError ||
+        new Error('Supabase client gagal diinisialisasi.'),
     };
   }
 
-  const { data: signInData, error: signInError } =
-    await supabase.auth.signInAnonymously();
-
-  if (signInError) {
-    return { user: null, session: null, error: signInError };
+  if (inFlightAnonymousAuth) {
+    return inFlightAnonymousAuth;
   }
 
-  return {
-    user: signInData?.user || signInData?.session?.user || null,
-    session: signInData?.session || null,
-    error: null,
-  };
+  inFlightAnonymousAuth = (async () => {
+    try {
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession();
+
+      if (sessionError) {
+        return { user: null, session: null, error: sessionError };
+      }
+
+      if (sessionData?.session?.user) {
+        return {
+          user: sessionData.session.user,
+          session: sessionData.session,
+          error: null,
+        };
+      }
+
+      const { data: signInData, error: signInError } =
+        await supabase.auth.signInAnonymously();
+
+      if (signInError) {
+        return { user: null, session: null, error: signInError };
+      }
+
+      const user = signInData?.user || signInData?.session?.user || null;
+      if (!user) {
+        return {
+          user: null,
+          session: null,
+          error: new Error(
+            'Supabase signInAnonymously tidak mengembalikan data user.'
+          ),
+        };
+      }
+
+      return {
+        user,
+        session: signInData?.session || null,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        user: null,
+        session: null,
+        error: err instanceof Error ? err : new Error(String(err)),
+      };
+    } finally {
+      inFlightAnonymousAuth = null;
+    }
+  })();
+
+  return inFlightAnonymousAuth;
 }

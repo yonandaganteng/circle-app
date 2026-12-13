@@ -160,11 +160,13 @@ export async function createCircleWithSession({
   if (sessionError) throw sessionError;
 
   const questionRows = await seedSessionQuestions(sessionRow.id);
+  const members = await fetchCircleMembers(circleRow.id);
+  const mappedMember = mapMemberRow(memberRow);
 
   return {
     circle: mapCircleRow(circleRow),
-    currentMember: mapMemberRow(memberRow),
-    members: [mapMemberRow(memberRow)],
+    currentMember: mappedMember,
+    members: members.length ? members : [mappedMember],
     session: mapSessionRow(sessionRow),
     questionMap: buildQuestionKeyMap(questionRows),
   };
@@ -238,7 +240,8 @@ export async function fetchCircleSnapshot(circleId, preferredSessionId = null) {
     .eq('id', circleId)
     .maybeSingle();
 
-  if (circleError || !circleRow) return null;
+  if (circleError) throw circleError;
+  if (!circleRow) return null;
 
   const members = await fetchCircleMembers(circleId);
 
@@ -363,12 +366,13 @@ export async function updateSessionStatus(sessionId, status) {
  */
 export function subscribeToCircleMembers(
   circleId,
-  { onMembersSync, onSessionChange } = {}
+  { onMemberInsert, onMembersSync, onSessionChange, onSyncError } = {}
 ) {
   if (!supabase || !circleId) return () => {};
 
+  const channelId = `circle-lobby:${circleId}:${Math.random().toString(36).slice(2, 7)}`;
   const channel = supabase
-    .channel(`circle-lobby:${circleId}`)
+    .channel(channelId)
     .on(
       'postgres_changes',
       {
@@ -377,12 +381,15 @@ export function subscribeToCircleMembers(
         table: 'members',
         filter: `circle_id=eq.${circleId}`,
       },
-      async () => {
+      async (payload) => {
+        if (payload?.eventType === 'INSERT' && payload?.new) {
+          onMemberInsert?.(mapMemberRow(payload.new));
+        }
         try {
           const latestMembers = await fetchCircleMembers(circleId);
           onMembersSync?.(latestMembers);
-        } catch {
-          // Ignore transient sync error; next event or manual refresh recovers
+        } catch (err) {
+          onSyncError?.(err);
         }
       }
     )
@@ -436,8 +443,8 @@ export function subscribeToCircleMembers(
               );
             }
           }
-        } catch {
-          // Ignore transient initial sync errors; live events keep updating
+        } catch (err) {
+          onSyncError?.(err);
         }
       }
     });

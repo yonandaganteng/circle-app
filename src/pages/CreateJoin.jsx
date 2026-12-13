@@ -14,7 +14,7 @@ const QUICK_CIRCLE_NAMES = [
 export default function CreateJoin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { createCircle, joinCircle, isSupabaseMode } = useCircle();
+  const { createCircle, joinCircle, supabaseError } = useCircle();
 
   const urlCode = (searchParams.get('code') || '')
     .trim()
@@ -122,6 +122,16 @@ export default function CreateJoin() {
           {tab === 'create' ? 'Build your squad room.' : 'Crash the circle.'}
         </h1>
       </div>
+
+      {/* Supabase Connection / Auth Error Banner */}
+      {supabaseError && (
+        <div className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3.5 text-xs font-semibold text-accent-coral leading-relaxed animate-pop-in">
+          <p className="font-display font-extrabold uppercase tracking-wider text-[11px] mb-0.5">
+            Supabase Error
+          </p>
+          <p className="text-off-white">{supabaseError}</p>
+        </div>
+      )}
 
       {/* Tab Switcher */}
       <div className="grid grid-cols-2 gap-2 p-1.5 bg-card-dark border-2 border-black rounded-2xl shadow-brutal-sm">
@@ -278,24 +288,6 @@ export default function CreateJoin() {
               placeholder="AK2026"
               className="brutal-input w-full px-3.5 py-3 rounded-xl font-display font-extrabold text-xl tracking-[0.22em] uppercase placeholder:text-off-white/25"
             />
-            {!isSupabaseMode && (
-              <div className="flex items-center gap-2 pt-1">
-                <span className="text-[11px] text-off-white/55">Demo room:</span>
-                {['AK2026', 'CHAOS1'].map((demoCode) => (
-                  <button
-                    key={demoCode}
-                    type="button"
-                    onClick={() => {
-                      setInviteCode(demoCode);
-                      setError('');
-                    }}
-                    className="px-2 py-0.5 text-[11px] font-display font-bold bg-canvas-dark hover:bg-accent-yellow hover:text-black text-accent-yellow border border-black rounded-md transition-colors"
-                  >
-                    {demoCode}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
 
           <div className="space-y-1.5">
