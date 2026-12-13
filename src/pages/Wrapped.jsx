@@ -2,6 +2,7 @@ import confetti from 'canvas-confetti';
 import { toPng } from 'html-to-image';
 import {
   Check,
+  ChevronDown,
   Download,
   Link as LinkIcon,
   Loader2,
@@ -49,6 +50,7 @@ export default function Wrapped() {
   const [searchParams] = useSearchParams();
   const {
     circle,
+    members,
     session,
     sessionVotes,
     isSupabaseMode,
@@ -62,6 +64,7 @@ export default function Wrapped() {
   const [exportAction, setExportAction] = useState(null);
   const isExporting = exportAction !== null;
   const [toast, setToast] = useState('');
+  const [isReceiptOpen, setIsReceiptOpen] = useState(false);
   const [codeFetchState, setCodeFetchState] = useState({
     code: '',
     data: null,
@@ -175,9 +178,41 @@ export default function Wrapped() {
       ? wrappedResults
       : null;
 
-  const activeResults = urlCode
+  const rawResults = urlCode
     ? codeWrappedData || matchingLocalWrapped
     : legacySharedData || wrappedResults;
+
+  // Normalize member list so WrappedCard always receives all circle members
+  const activeResults = useMemo(() => {
+    if (!rawResults) return null;
+
+    const existingMembers =
+      rawResults.members ||
+      rawResults.circleMembers ||
+      rawResults.memberRankings ||
+      rawResults.leaderboard ||
+      (Array.isArray(members) && members.length > 0 ? members : null);
+
+    if (existingMembers && existingMembers.length > 0) {
+      return {
+        ...rawResults,
+        members: existingMembers,
+      };
+    }
+
+    // Fallback: extract unique members from questionOutcomes if needed
+    const derivedMap = new Map();
+    (rawResults.questionOutcomes || []).forEach(({ winner }) => {
+      if (winner?.nickname && !derivedMap.has(winner.id || winner.nickname)) {
+        derivedMap.set(winner.id || winner.nickname, winner);
+      }
+    });
+
+    return {
+      ...rawResults,
+      members: Array.from(derivedMap.values()),
+    };
+  }, [rawResults, members]);
 
   useEffect(() => {
     if (!activeResults || hasCelebratedRef.current) return;
@@ -330,7 +365,6 @@ export default function Wrapped() {
           if (err?.name === 'AbortError') {
             return;
           }
-          // Fall through to PNG download if native share fails on this device
         }
       }
 
@@ -493,42 +527,62 @@ export default function Wrapped() {
         </section>
       )}
 
-      {/* Full 10-Question Breakdown Receipt */}
+      {/* Collapsible Full 10-Question Breakdown Receipt */}
       {activeResults.questionOutcomes?.length > 0 && (
-        <section className="brutal-card p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display font-extrabold text-sm uppercase tracking-wider text-off-white">
-              Full Roast Receipt ({activeResults.answeredCount}/10)
-            </h2>
-            <span className="text-[11px] font-display font-bold text-accent-yellow">
-              MVP: {activeResults.mvpMember?.nickname}
-            </span>
-          </div>
+        <section className="brutal-card overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setIsReceiptOpen((prev) => !prev)}
+            aria-expanded={isReceiptOpen}
+            className="w-full p-5 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors"
+          >
+            <div className="min-w-0">
+              <h2 className="font-display font-extrabold text-sm uppercase tracking-wider text-off-white">
+                Full Roast Receipt ({activeResults.answeredCount}/10)
+              </h2>
+              <p className="text-[11px] font-display font-bold text-accent-yellow mt-0.5">
+                MVP: {activeResults.mvpMember?.nickname || '-'} • Tap to{' '}
+                {isReceiptOpen ? 'hide' : 'view'} details
+              </p>
+            </div>
 
-          <ul className="space-y-2">
-            {activeResults.questionOutcomes.map(({ question, winner }) => (
-              <li
-                key={question.id}
-                className="flex items-center justify-between gap-3 p-2.5 bg-canvas-dark border-2 border-black rounded-xl"
-              >
-                <div className="min-w-0">
-                  <p className="font-display font-bold text-xs text-accent-lime uppercase tracking-wide truncate">
-                    {question.awardEmoji} {question.awardTitle}
-                  </p>
-                  <p className="text-[11px] text-off-white/70 truncate mt-0.5">
-                    {question.prompt}
-                  </p>
-                </div>
+            <div className="w-8 h-8 rounded-xl bg-canvas-dark border-2 border-black flex items-center justify-center shrink-0">
+              <ChevronDown
+                className={`w-4 h-4 text-accent-lime stroke-[2.5] transition-transform duration-200 ${
+                  isReceiptOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </div>
+          </button>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="font-display font-bold text-xs text-off-white">
-                    {winner.nickname}
-                  </span>
-                  <MemberAvatar member={winner} size="xs" />
-                </div>
-              </li>
-            ))}
-          </ul>
+          {isReceiptOpen && (
+            <div className="px-5 pb-5 pt-1 border-t border-white/10">
+              <ul className="space-y-2 mt-3">
+                {activeResults.questionOutcomes.map(({ question, winner }) => (
+                  <li
+                    key={question.id}
+                    className="flex items-center justify-between gap-3 p-2.5 bg-canvas-dark border-2 border-black rounded-xl"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-display font-bold text-xs text-accent-lime uppercase tracking-wide truncate">
+                        {question.awardEmoji} {question.awardTitle}
+                      </p>
+                      <p className="text-[11px] text-off-white/70 truncate mt-0.5">
+                        {question.prompt}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-display font-bold text-xs text-off-white">
+                        {winner.nickname}
+                      </span>
+                      <MemberAvatar member={winner} size="xs" />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
       )}
     </main>
