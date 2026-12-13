@@ -121,12 +121,12 @@ export const AVATAR_PALETTE = [
 ];
 
 export const DEMO_FRIENDS = [
-  { nickname: 'Dinda', emoji: '💅', vibe: 'Always OTW' },
-  { nickname: 'Raka', emoji: '🧢', vibe: 'Professional Ghoster' },
-  { nickname: 'Nadia', emoji: '🎧', vibe: '2AM Overthinker' },
-  { nickname: 'Bima', emoji: '☕', vibe: 'Iced Matcha CFO' },
-  { nickname: 'Salsa', emoji: '📸', vibe: 'Hot Tea Intel' },
-  { nickname: 'Gio', emoji: '🛵', vibe: 'Wacana Enthusiast' },
+  { nickname: 'Yoyo', emoji: '💅', vibe: 'Always OTW' },
+  { nickname: 'Rafid', emoji: '🧢', vibe: 'Professional Ghoster' },
+  { nickname: 'Akbar', emoji: '🎧', vibe: '2AM Overthinker' },
+  { nickname: 'Haziq', emoji: '☕', vibe: 'Iced Matcha CFO' },
+  { nickname: 'Abi', emoji: '📸', vibe: 'Hot Tea Intel' },
+  { nickname: 'Zidane', emoji: '🛵', vibe: 'Wacana Enthusiast' },
 ];
 
 export const PRESET_CIRCLES = {
