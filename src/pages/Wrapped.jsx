@@ -3,7 +3,9 @@ import { toPng } from 'html-to-image';
 import {
   Check,
   ChevronDown,
+  Clock,
   Download,
+  Eye,
   Link as LinkIcon,
   Loader2,
   RotateCcw,
@@ -21,6 +23,7 @@ import {
   decodeWrappedSharePayload,
   useCircle,
 } from '../context/CircleContext';
+import { supabase } from '../services/supabase';
 import {
   fetchWrappedByInviteCode,
   subscribeToSessionVotes,
@@ -51,6 +54,7 @@ export default function Wrapped() {
   const {
     circle,
     members,
+    currentMember,
     session,
     sessionVotes,
     isSupabaseMode,
@@ -65,6 +69,8 @@ export default function Wrapped() {
   const isExporting = exportAction !== null;
   const [toast, setToast] = useState('');
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
+  const [forceRevealed, setForceRevealed] = useState(false);
+  const [liveVoteRows, setLiveVoteRows] = useState(null);
   const [codeFetchState, setCodeFetchState] = useState({
     code: '',
     data: null,
@@ -171,6 +177,51 @@ export default function Wrapped() {
     refreshWrappedStats,
   ]);
 
+  // Track all votes in active session for accurate per-member completion status
+  useEffect(() => {
+    if (
+      urlCode ||
+      legacySharedData ||
+      !isSupabaseMode ||
+      persistenceMode !== 'supabase' ||
+      !session?.id ||
+      !supabase
+    ) {
+      return undefined;
+    }
+
+    let active = true;
+
+    const syncSessionVoteRows = async () => {
+      const { data } = await supabase
+        .from('votes')
+        .select('voter_member_id, question_id')
+        .eq('session_id', session.id);
+
+      if (active && Array.isArray(data)) {
+        setLiveVoteRows(data);
+        refreshWrappedStats();
+      }
+    };
+
+    syncSessionVoteRows();
+    const unsubscribe = subscribeToSessionVotes(session.id, () => {
+      syncSessionVoteRows();
+    });
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
+  }, [
+    urlCode,
+    legacySharedData,
+    isSupabaseMode,
+    persistenceMode,
+    session?.id,
+    refreshWrappedStats,
+  ]);
+
   const matchingLocalWrapped =
     urlCode &&
     wrappedResults &&
@@ -200,7 +251,6 @@ export default function Wrapped() {
       };
     }
 
-    // Fallback: extract unique members from questionOutcomes if needed
     const derivedMap = new Map();
     (rawResults.questionOutcomes || []).forEach(({ winner }) => {
       if (winner?.nickname && !derivedMap.has(winner.id || winner.nickname)) {
@@ -214,8 +264,62 @@ export default function Wrapped() {
     };
   }, [rawResults, members]);
 
+  // Compute completion progress per member (10 questions total)
+  const memberProgressList = useMemo(() => {
+    const squad = Array.isArray(members) ? members : [];
+    const votesSource = Array.isArray(liveVoteRows)
+      ? liveVoteRows
+      : Array.isArray(sessionVotes)
+        ? sessionVotes
+        : [];
+
+    const questionsByMember = new Map();
+    votesSource.forEach((v) => {
+      const voterId = v.voter_member_id || v.voterMemberId || v.member_id;
+      const qId = v.question_id || v.questionId;
+      if (!voterId || !qId) return;
+      if (!questionsByMember.has(voterId)) {
+        questionsByMember.set(voterId, new Set());
+      }
+      questionsByMember.get(voterId).add(String(qId));
+    });
+
+    return squad.map((m) => {
+      const answeredCount = questionsByMember.get(m.id)?.size || 0;
+      const clampedCount = Math.min(answeredCount, 10);
+      return {
+        ...m,
+        answeredCount: clampedCount,
+        isDone: clampedCount >= 10,
+      };
+    });
+  }, [members, liveVoteRows, sessionVotes]);
+
+  const completedCount = memberProgressList.filter((m) => m.isDone).length;
+  const totalSquadCount = memberProgressList.length;
+
+  const isHost = Boolean(
+    currentMember?.is_host ||
+      currentMember?.isHost ||
+      (circle?.created_by &&
+        (currentMember?.user_id === circle.created_by ||
+          currentMember?.userId === circle.created_by)) ||
+      (memberProgressList[0]?.id &&
+        currentMember?.id === memberProgressList[0].id)
+  );
+
+  // Show Waiting Room when inside an active session and not all members have finished 10 questions
+  const isWaitingForSquad =
+    !urlCode &&
+    !legacySharedData &&
+    !forceRevealed &&
+    isSupabaseMode &&
+    persistenceMode === 'supabase' &&
+    totalSquadCount > 1 &&
+    completedCount < totalSquadCount;
+
   useEffect(() => {
-    if (!activeResults || hasCelebratedRef.current) return;
+    if (!activeResults || isWaitingForSquad || hasCelebratedRef.current) return;
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -233,7 +337,7 @@ export default function Wrapped() {
     }, 220);
 
     return () => clearTimeout(timer);
-  }, [activeResults]);
+  }, [activeResults, isWaitingForSquad]);
 
   const showToast = (msg) => {
     setToast(msg);
@@ -254,6 +358,85 @@ export default function Wrapped() {
             Fetching your circle&apos;s chaos statistics.
           </p>
         </div>
+      </main>
+    );
+  }
+
+  // Opsi A: Waiting Room until all squad members complete all 10 questions
+  if (isWaitingForSquad) {
+    return (
+      <main className="w-full max-w-md mx-auto px-4 pt-6 pb-14 space-y-5">
+        <section className="text-center space-y-2">
+          <StickerBadge color="yellow" rotate={-2} size="sm" icon={Clock}>
+            WAITING FOR SQUAD ({completedCount}/{totalSquadCount})
+          </StickerBadge>
+          <h1 className="font-display font-extrabold text-2xl sm:text-[28px] text-off-white">
+            Hold up! Still cooking...
+          </h1>
+          <p className="text-xs sm:text-sm text-off-white/75">
+            Your Wrapped card unlocks automatically once everyone finishes voting
+            on all 10 questions.
+          </p>
+        </section>
+
+        <section className="brutal-card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="font-display font-extrabold text-xs uppercase tracking-wider text-off-white/80">
+              LIVE VOTING PROGRESS
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-display font-bold text-accent-lime">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Syncing live</span>
+            </span>
+          </div>
+
+          <ul className="space-y-2">
+            {memberProgressList.map((member) => (
+              <li
+                key={member.id}
+                className="flex items-center justify-between gap-3 p-2.5 bg-canvas-dark border-2 border-black rounded-xl"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <MemberAvatar member={member} size="xs" />
+                  <span className="font-display font-bold text-xs text-off-white truncate">
+                    {member.nickname}
+                    {member.id === currentMember?.id ? ' (You)' : ''}
+                  </span>
+                </div>
+
+                {member.isDone ? (
+                  <span className="px-2.5 py-1 bg-accent-lime text-black font-display font-extrabold text-[10px] uppercase tracking-wider border border-black rounded-lg shrink-0">
+                    DONE ✓
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-1 bg-accent-yellow/20 text-accent-yellow font-display font-extrabold text-[10px] uppercase tracking-wider border border-accent-yellow/40 rounded-lg shrink-0">
+                    {member.answeredCount}/10
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        {isHost ? (
+          <section className="space-y-2 text-center">
+            <button
+              type="button"
+              onClick={() => setForceRevealed(true)}
+              className="brutal-btn w-full py-3 px-4 bg-card-dark hover:bg-[#362C4B] text-off-white font-display font-bold text-xs rounded-2xl flex items-center justify-center gap-2"
+            >
+              <Eye className="w-4 h-4 text-accent-yellow stroke-[2.5]" />
+              <span>Reveal Result Now (Skip Waiting)</span>
+            </button>
+            <p className="text-[11px] text-off-white/55">
+              Host control: unlock early if someone went AFK.
+            </p>
+          </section>
+        ) : (
+          <p className="text-center text-xs text-off-white/60">
+            Tell your friends to hurry up — results will appear automatically!
+          </p>
+        )}
       </main>
     );
   }
@@ -417,6 +600,7 @@ export default function Wrapped() {
   };
 
   const handleReplay = async () => {
+    setForceRevealed(false);
     await startQuiz(true);
     navigate('/play');
   };
