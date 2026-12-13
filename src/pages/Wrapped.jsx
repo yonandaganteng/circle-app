@@ -23,7 +23,6 @@ import {
   decodeWrappedSharePayload,
   useCircle,
 } from '../context/CircleContext';
-import { supabase } from '../services/supabase';
 import {
   fetchWrappedByInviteCode,
   subscribeToSessionVotes,
@@ -70,7 +69,6 @@ export default function Wrapped() {
   const [toast, setToast] = useState('');
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
   const [forceRevealed, setForceRevealed] = useState(false);
-  const [liveVoteRows, setLiveVoteRows] = useState(null);
   const [codeFetchState, setCodeFetchState] = useState({
     code: '',
     data: null,
@@ -173,52 +171,7 @@ export default function Wrapped() {
     isSupabaseMode,
     persistenceMode,
     session?.id,
-    sessionVotes.length,
-    refreshWrappedStats,
-  ]);
-
-  // Track all votes in active session for accurate per-member completion status
-  useEffect(() => {
-    if (
-      urlCode ||
-      legacySharedData ||
-      !isSupabaseMode ||
-      persistenceMode !== 'supabase' ||
-      !session?.id ||
-      !supabase
-    ) {
-      return undefined;
-    }
-
-    let active = true;
-
-    const syncSessionVoteRows = async () => {
-      const { data } = await supabase
-        .from('votes')
-        .select('voter_member_id, question_id')
-        .eq('session_id', session.id);
-
-      if (active && Array.isArray(data)) {
-        setLiveVoteRows(data);
-        refreshWrappedStats();
-      }
-    };
-
-    syncSessionVoteRows();
-    const unsubscribe = subscribeToSessionVotes(session.id, () => {
-      syncSessionVoteRows();
-    });
-
-    return () => {
-      active = false;
-      if (unsubscribe) unsubscribe();
-    };
-  }, [
-    urlCode,
-    legacySharedData,
-    isSupabaseMode,
-    persistenceMode,
-    session?.id,
+    sessionVotes?.length,
     refreshWrappedStats,
   ]);
 
@@ -264,14 +217,10 @@ export default function Wrapped() {
     };
   }, [rawResults, members]);
 
-  // Compute completion progress per member (10 questions total)
+  // Compute completion progress per member (10 questions total) from sessionVotes
   const memberProgressList = useMemo(() => {
     const squad = Array.isArray(members) ? members : [];
-    const votesSource = Array.isArray(liveVoteRows)
-      ? liveVoteRows
-      : Array.isArray(sessionVotes)
-        ? sessionVotes
-        : [];
+    const votesSource = Array.isArray(sessionVotes) ? sessionVotes : [];
 
     const questionsByMember = new Map();
     votesSource.forEach((v) => {
@@ -293,7 +242,7 @@ export default function Wrapped() {
         isDone: clampedCount >= 10,
       };
     });
-  }, [members, liveVoteRows, sessionVotes]);
+  }, [members, sessionVotes]);
 
   const completedCount = memberProgressList.filter((m) => m.isDone).length;
   const totalSquadCount = memberProgressList.length;
