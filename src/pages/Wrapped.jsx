@@ -98,6 +98,7 @@ export default function Wrapped() {
     error: '',
   });
   const hasCelebratedRef = useRef(false);
+  const wrappedCardRef = useRef(null);
 
   const urlCode = (searchParams.get('code') || '')
     .trim()
@@ -484,7 +485,8 @@ export default function Wrapped() {
   }
 
   const renderWrappedPngDataUrl = async () => {
-    const cardNode = document.getElementById('wrapped-export-card');
+    const cardNode =
+      wrappedCardRef.current || document.getElementById('wrapped-export-card');
     if (!cardNode) return null;
 
     if (document.fonts?.ready) {
@@ -642,7 +644,7 @@ export default function Wrapped() {
       {/* 9:16 Instagram Story Exportable Card (360x640 -> 1080x1920 @ 3x) */}
       <section className="animate-pop-in -mx-4 sm:mx-0 flex justify-center overflow-x-auto">
         <div className="rounded-[24px] ring-1 ring-white/15 overflow-hidden shrink-0">
-          <WrappedCard data={activeResults} />
+          <WrappedCard ref={wrappedCardRef} data={activeResults} />
         </div>
       </section>
 

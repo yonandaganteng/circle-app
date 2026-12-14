@@ -1,3 +1,4 @@
+import { forwardRef } from 'react';
 import {
   BatteryLow,
   BedDouble,
@@ -7,6 +8,7 @@ import {
   Eye,
   Flame,
   Ghost,
+  Globe,
   Heart,
   Mic,
   Sparkles,
@@ -14,6 +16,24 @@ import {
   Zap,
 } from 'lucide-react';
 import StickerBadge from './StickerBadge';
+
+const DEFAULT_PUBLIC_DOMAIN = 'circle-app-wine.vercel.app';
+
+function getDisplayDomain() {
+  if (typeof window === 'undefined' || !window.location?.host) {
+    return DEFAULT_PUBLIC_DOMAIN;
+  }
+  const hostname = window.location.hostname || '';
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.startsWith('127.') ||
+    hostname.endsWith('.local')
+  ) {
+    return DEFAULT_PUBLIC_DOMAIN;
+  }
+  return window.location.host;
+}
 
 const AWARD_CARD_COLORS = [
   'bg-accent-purple text-black',
@@ -54,7 +74,7 @@ function resolveAwardIcon(award) {
   return Zap;
 }
 
-export default function WrappedCard({ data }) {
+const WrappedCard = forwardRef(function WrappedCard({ data }, ref) {
   if (!data) return null;
 
   const {
@@ -69,9 +89,11 @@ export default function WrappedCard({ data }) {
   } = data;
 
   const totalMembers = memberCount || members.length || 0;
+  const displayDomain = getDisplayDomain();
 
   return (
     <div
+      ref={ref}
       id="wrapped-export-card"
       className="w-[360px] h-[640px] box-border mx-auto p-6 bg-[#211B2E] flex items-center justify-center select-none overflow-hidden"
       style={{
@@ -234,22 +256,38 @@ export default function WrappedCard({ data }) {
             </div>
           </div>
 
-          {/* 5. Story Footer Stamp */}
-          <div className="w-full box-border flex items-center justify-between gap-2 pt-2 border-t-2 border-dashed border-off-white/20">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="px-1.5 py-0.5 bg-accent-lime text-black font-display font-extrabold text-[9px] border border-black rounded shrink-0 whitespace-nowrap">
-                CIRCLE?!
-              </span>
-              <span className="text-[9.5px] font-medium text-off-white/70 whitespace-nowrap">
-                Certified Friend Stats
+          {/* 5. Story Footer Stamp & Domain Watermark Badge */}
+          <div className="w-full box-border pt-2 pb-0.5 border-t-2 border-dashed border-off-white/20 space-y-2">
+            <div className="w-full box-border flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="px-1.5 py-0.5 bg-accent-lime text-black font-display font-extrabold text-[9px] border border-black rounded shrink-0 whitespace-nowrap">
+                  CIRCLE?!
+                </span>
+                <span className="text-[9.5px] font-medium text-off-white/70 whitespace-nowrap">
+                  Certified Friend Stats
+                </span>
+              </div>
+              <span className="text-[9.5px] font-display font-bold text-accent-yellow uppercase tracking-wider shrink-0 whitespace-nowrap">
+                NO CAP • 2026
               </span>
             </div>
-            <span className="text-[9.5px] font-display font-bold text-accent-yellow uppercase tracking-wider shrink-0 whitespace-nowrap">
-              NO CAP • 2026
-            </span>
+
+            <div className="w-full box-border flex justify-center">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-canvas-dark border-2 border-black rounded-full shadow-brutal-sm">
+                <Globe className="w-3 h-3 text-accent-lime shrink-0 stroke-[2.5]" />
+                <span className="font-display font-bold text-[9.5px] tracking-wider uppercase text-off-white/80 whitespace-nowrap">
+                  PLAY AT{' '}
+                  <span className="font-mono font-bold lowercase tracking-normal text-accent-lime">
+                    {displayDomain}
+                  </span>
+                </span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
     </div>
   );
-}
+});
+
+export default WrappedCard;
