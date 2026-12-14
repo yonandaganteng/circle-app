@@ -10,7 +10,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import MemberAvatar from '../components/MemberAvatar';
 import StickerBadge from '../components/StickerBadge';
@@ -30,7 +30,8 @@ export default function Lobby() {
     supabaseError,
     isRestoringSession,
     isLoading,
-    refreshMembers,
+    authReady,
+    refreshCircleSession,
     addDemoFriend,
     removeMember,
     startQuiz,
@@ -38,33 +39,57 @@ export default function Lobby() {
 
   const [toastMessage, setToastMessage] = useState('');
   const [isStarting, setIsStarting] = useState(false);
+  const hasRedirectedRef = useRef(false);
 
   const isSessionActive =
     session?.status === 'active' ||
     session?.status === 'in_progress' ||
     quizStatus === 'in_progress';
 
-  // Fetch ulang daftar anggota dari tabel `members` Supabase setiap kali Lobby dibuka
+  // Fetch snapshot & jalankan polling cadangan ringan (2.5 detik) selama di Lobby
   useEffect(() => {
-    if (isSupabaseMode && persistenceMode === 'supabase' && circle?.id) {
-      refreshMembers();
+    if (
+      !isSupabaseMode ||
+      !authReady ||
+      persistenceMode !== 'supabase' ||
+      !circle?.id ||
+      isSessionActive
+    ) {
+      return undefined;
     }
-  }, [isSupabaseMode, persistenceMode, circle?.id, refreshMembers]);
 
-  // Auto-navigate joined members into GameRoom when host starts session via Realtime
+    refreshCircleSession();
+    const pollTimer = setInterval(() => {
+      refreshCircleSession();
+    }, 2500);
+
+    return () => {
+      clearInterval(pollTimer);
+    };
+  }, [
+    isSupabaseMode,
+    authReady,
+    persistenceMode,
+    circle?.id,
+    isSessionActive,
+    refreshCircleSession,
+  ]);
+
+  // Auto-navigate seluruh anggota ke GameRoom saat sesi berubah menjadi active / in_progress
   useEffect(() => {
     if (
       isSupabaseMode &&
       persistenceMode === 'supabase' &&
       circle &&
       isSessionActive &&
-      members.length >= 2
+      members.length >= 2 &&
+      !hasRedirectedRef.current
     ) {
+      hasRedirectedRef.current = true;
       navigate('/play');
     }
   }, [
     isSupabaseMode,
-    isDemoMode,
     persistenceMode,
     circle,
     isSessionActive,
@@ -152,7 +177,10 @@ export default function Lobby() {
     setIsStarting(true);
     try {
       await startQuiz(true);
-      navigate('/play');
+      if (!hasRedirectedRef.current) {
+        hasRedirectedRef.current = true;
+        navigate('/play');
+      }
     } catch (err) {
       showToast(err?.message || 'Failed to start quiz');
     } finally {

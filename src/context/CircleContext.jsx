@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { flushSync } from 'react-dom';
@@ -19,6 +20,7 @@ import {
   createNewSessionForCircle,
   fetchCircleMembers,
   fetchCircleSnapshot,
+  fetchLatestSession,
   joinCircleWithCode,
   removeCircleMember,
   seedSessionQuestions,
@@ -324,6 +326,31 @@ export function decodeWrappedSharePayload(token) {
   }
 }
 
+function shouldApplyIncomingSession(prevSession, nextSession) {
+  if (!nextSession) return false;
+  if (!prevSession || prevSession.id === nextSession.id) return true;
+  if (prevSession.createdAt && nextSession.createdAt) {
+    return (
+      new Date(nextSession.createdAt).getTime() >=
+      new Date(prevSession.createdAt).getTime()
+    );
+  }
+  return true;
+}
+
+function mergeSessionVoteRow(existingRows = [], savedRow) {
+  if (!savedRow) return existingRows;
+  const filtered = existingRows.filter(
+    (row) =>
+      row.id !== savedRow.id &&
+      !(
+        row.question_id === savedRow.question_id &&
+        row.voter_id === savedRow.voter_id
+      )
+  );
+  return [...filtered, savedRow];
+}
+
 function deriveMyVotesFromRows(rows, currentMemberId, questionMap) {
   if (!rows?.length || !currentMemberId || !questionMap) return {};
   const keyByUuid = Object.fromEntries(
@@ -343,6 +370,8 @@ function deriveMyVotesFromRows(rows, currentMemberId, questionMap) {
 
 export function CircleProvider({ children }) {
   const [state, setState] = useState(loadInitialState);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
 
   // Demo mode is ONLY allowed when VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY is empty
   const isSupabaseMode = isSupabaseConfigured;
@@ -485,7 +514,7 @@ export function CircleProvider({ children }) {
 
   // Subscribe to Realtime `members` & `sessions` updates in Lobby / Game Room
   useEffect(() => {
-    if (!isSupabaseMode || !state.circle?.id) {
+    if (!isSupabaseMode || !authReady || !state.circle?.id) {
       return undefined;
     }
 
@@ -509,7 +538,17 @@ export function CircleProvider({ children }) {
       },
       onSessionChange: (nextSession, newQuestionMap) => {
         setState((prev) => {
+          if (!shouldApplyIncomingSession(prev.session, nextSession)) {
+            return prev;
+          }
           const isNewSession = nextSession?.id && nextSession.id !== prev.session?.id;
+          if (isNewSession) {
+            try {
+              sessionStorage.removeItem(GAME_PROGRESS_STORAGE_KEY);
+            } catch {
+              // Ignore storage errors
+            }
+          }
           const hasNewQuestions =
             newQuestionMap && Object.keys(newQuestionMap).length > 0;
           return {
@@ -537,7 +576,7 @@ export function CircleProvider({ children }) {
     return () => {
       unsubscribe();
     };
-  }, [isSupabaseMode, state.circle?.id]);
+  }, [isSupabaseMode, authReady, state.circle?.id]);
 
   const hasQuestionMap = Object.keys(state.questionMap || {}).length > 0;
 
@@ -545,6 +584,7 @@ export function CircleProvider({ children }) {
   useEffect(() => {
     if (
       !isSupabaseMode ||
+      !authReady ||
       state.persistenceMode !== 'supabase' ||
       !state.session?.id ||
       hasQuestionMap
@@ -569,11 +609,22 @@ export function CircleProvider({ children }) {
     return () => {
       active = false;
     };
-  }, [isSupabaseMode, state.persistenceMode, state.session?.id, hasQuestionMap]);
+  }, [
+    isSupabaseMode,
+    authReady,
+    state.persistenceMode,
+    state.session?.id,
+    hasQuestionMap,
+  ]);
 
   // Subscribe to Realtime `votes` updates during active Game Room session
   useEffect(() => {
-    if (!isSupabaseMode || state.persistenceMode !== 'supabase' || !state.session?.id) {
+    if (
+      !isSupabaseMode ||
+      !authReady ||
+      state.persistenceMode !== 'supabase' ||
+      !state.session?.id
+    ) {
       return undefined;
     }
 
@@ -584,6 +635,7 @@ export function CircleProvider({ children }) {
       .then((rows) => {
         if (!active) return;
         setState((prev) => {
+          if (prev.session?.id !== sessionId) return prev;
           const myVotes = deriveMyVotesFromRows(
             rows,
             prev.currentUserId,
@@ -600,6 +652,7 @@ export function CircleProvider({ children }) {
 
     const unsubscribe = subscribeToSessionVotes(sessionId, (rows) => {
       setState((prev) => {
+        if (prev.session?.id !== sessionId) return prev;
         const myVotes = deriveMyVotesFromRows(
           rows,
           prev.currentUserId,
@@ -617,7 +670,7 @@ export function CircleProvider({ children }) {
       active = false;
       unsubscribe();
     };
-  }, [isSupabaseMode, state.persistenceMode, state.session?.id]);
+  }, [isSupabaseMode, authReady, state.persistenceMode, state.session?.id]);
 
   const ensureAuthUserId = useCallback(async () => {
     if (!isSupabaseMode) return null;
@@ -655,6 +708,51 @@ export function CircleProvider({ children }) {
       setSupabaseError(errMessage);
       console.error('[CIRCLE?!] fetchCircleMembers error:', errMessage);
       return [];
+    }
+  }, [isSupabaseMode, state.circle?.id]);
+
+  const refreshCircleSession = useCallback(async () => {
+    if (!isSupabaseMode || !state.circle?.id) return null;
+    try {
+      const snapshot = await fetchCircleSnapshot(state.circle.id);
+      if (!snapshot) return null;
+      setSupabaseError('');
+      setState((prev) => {
+        const nextSession = snapshot.session;
+        const applySession = shouldApplyIncomingSession(prev.session, nextSession);
+        const resolvedSession = applySession ? nextSession : prev.session;
+        const isNewSession =
+          applySession &&
+          nextSession?.id &&
+          nextSession.id !== prev.session?.id;
+        if (isNewSession) {
+          try {
+            sessionStorage.removeItem(GAME_PROGRESS_STORAGE_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        const hasNewQuestions =
+          snapshot.questionMap && Object.keys(snapshot.questionMap).length > 0;
+        return {
+          ...prev,
+          members: snapshot.members?.length ? snapshot.members : prev.members,
+          session: resolvedSession,
+          questionMap: hasNewQuestions
+            ? snapshot.questionMap
+            : isNewSession
+              ? {}
+              : prev.questionMap,
+          quizStatus: mapSessionStatusToQuizStatus(resolvedSession?.status),
+          votes: isNewSession ? {} : prev.votes,
+          sessionVotes: isNewSession ? [] : prev.sessionVotes,
+          rpcWrappedResults: isNewSession ? null : prev.rpcWrappedResults,
+        };
+      });
+      return snapshot.session;
+    } catch (err) {
+      console.warn('[CIRCLE?!] refreshCircleSession error:', err?.message);
+      return null;
     }
   }, [isSupabaseMode, state.circle?.id]);
 
@@ -1023,54 +1121,185 @@ export function CircleProvider({ children }) {
     }));
   };
 
-  const castVote = async (questionKey, targetMemberId) => {
-    // Optimistically update local UI state immediately
-    setState((prev) => ({
-      ...prev,
-      votes: {
-        ...prev.votes,
-        [questionKey]: targetMemberId,
-      },
-    }));
+  const castVote = useCallback(
+    async (questionKey, targetMemberId) => {
+      // Optimistically update local UI state immediately
+      setState((prev) => ({
+        ...prev,
+        votes: {
+          ...prev.votes,
+          [questionKey]: targetMemberId,
+        },
+      }));
 
-    if (isSupabaseMode && state.persistenceMode === 'supabase') {
-      if (!state.session?.id || !state.currentUserId) return;
+      const currentState = latestStateRef.current;
+      if (isSupabaseMode && currentState.persistenceMode === 'supabase') {
+        const sessionId = currentState.session?.id;
+        const voterId = currentState.currentUserId;
+        if (!sessionId || !voterId) return false;
 
-      let questionUuid = state.questionMap?.[questionKey];
-      if (!questionUuid) {
-        try {
-          const qRows = await seedSessionQuestions(state.session.id);
-          const rebuiltMap = buildQuestionKeyMap(qRows);
-          questionUuid = rebuiltMap[questionKey];
-          if (Object.keys(rebuiltMap).length > 0) {
-            setState((prev) => ({
-              ...prev,
-              questionMap: rebuiltMap,
-            }));
+        let questionUuid = currentState.questionMap?.[questionKey];
+        if (!questionUuid) {
+          try {
+            const qRows = await seedSessionQuestions(sessionId);
+            const rebuiltMap = buildQuestionKeyMap(qRows);
+            questionUuid = rebuiltMap[questionKey];
+            if (Object.keys(rebuiltMap).length > 0) {
+              setState((prev) => ({
+                ...prev,
+                questionMap: rebuiltMap,
+              }));
+            }
+          } catch {
+            return false;
           }
-        } catch {
-          return;
+        }
+        if (!questionUuid) return false;
+
+        try {
+          const savedRow = await submitVote({
+            sessionId,
+            questionId: questionUuid,
+            voterId,
+            targetMemberId,
+          });
+          if (savedRow) {
+            setState((prev) => {
+              if (prev.session?.id !== sessionId) return prev;
+              return {
+                ...prev,
+                sessionVotes: mergeSessionVoteRow(prev.sessionVotes, savedRow),
+              };
+            });
+          }
+          return true;
+        } catch (err) {
+          console.error('[CIRCLE?!] Vote submission failed:', err);
+          setSupabaseError(
+            formatSupabaseError(err, 'Gagal menyimpan vote ke Supabase.')
+          );
+          return false;
         }
       }
-      if (!questionUuid) return;
 
-      try {
-        await submitVote({
-          sessionId: state.session.id,
-          questionId: questionUuid,
-          voterId: state.currentUserId,
-          targetMemberId,
-        });
-      } catch (err) {
-        console.error('[CIRCLE?!] Vote submission failed:', err);
-        setSupabaseError(
-          formatSupabaseError(err, 'Gagal menyimpan vote ke Supabase.')
-        );
-      }
-    }
-  };
+      return true;
+    },
+    [isSupabaseMode]
+  );
 
   const activeSessionId = state.session?.id;
+
+  const refreshGameSync = useCallback(async () => {
+    const currentState = latestStateRef.current;
+    if (
+      !isSupabaseMode ||
+      currentState.persistenceMode !== 'supabase' ||
+      !currentState.session?.id
+    ) {
+      return null;
+    }
+
+    const sessionId = currentState.session.id;
+    const circleId = currentState.circle?.id;
+
+    try {
+      const [rows, latestSession] = await Promise.all([
+        fetchSessionVotes(sessionId),
+        circleId ? fetchLatestSession(circleId) : Promise.resolve(null),
+      ]);
+
+      setState((prev) => {
+        if (prev.session?.id !== sessionId) return prev;
+        const myVotes = deriveMyVotesFromRows(
+          rows,
+          prev.currentUserId,
+          prev.questionMap
+        );
+        const nextSession =
+          latestSession && latestSession.id === sessionId
+            ? latestSession
+            : prev.session;
+        return {
+          ...prev,
+          session: nextSession,
+          quizStatus: mapSessionStatusToQuizStatus(nextSession?.status),
+          sessionVotes: rows,
+          votes: Object.keys(myVotes).length ? myVotes : prev.votes,
+        };
+      });
+
+      return { rows, session: latestSession };
+    } catch (err) {
+      console.warn('[CIRCLE?!] refreshGameSync error:', err?.message);
+      return null;
+    }
+  }, [isSupabaseMode]);
+
+  const ensureAllVotesSubmitted = useCallback(async () => {
+    const currentState = latestStateRef.current;
+    if (
+      !isSupabaseMode ||
+      currentState.persistenceMode !== 'supabase' ||
+      !currentState.session?.id ||
+      !currentState.currentUserId
+    ) {
+      return 0;
+    }
+
+    const sessionId = currentState.session.id;
+    const voterId = currentState.currentUserId;
+    let qMap = currentState.questionMap || {};
+
+    if (Object.keys(qMap).length < MOCK_QUESTIONS.length) {
+      try {
+        const qRows = await seedSessionQuestions(sessionId);
+        const rebuiltMap = buildQuestionKeyMap(qRows);
+        if (Object.keys(rebuiltMap).length > 0) {
+          qMap = rebuiltMap;
+          setState((prev) => ({
+            ...prev,
+            questionMap: rebuiltMap,
+          }));
+        }
+      } catch {
+        // Proceed with existing map
+      }
+    }
+
+    const latestRows = await fetchSessionVotes(sessionId).catch(
+      () => currentState.sessionVotes || []
+    );
+    const existingQuestionIds = new Set(
+      latestRows
+        .filter((r) => r.voter_id === voterId)
+        .map((r) => r.question_id)
+    );
+
+    const localVotes = latestStateRef.current.votes || {};
+    const missingEntries = Object.entries(localVotes).filter(([qKey, targetId]) => {
+      const qUuid = qMap[qKey];
+      return Boolean(qUuid && targetId && !existingQuestionIds.has(qUuid));
+    });
+
+    if (missingEntries.length > 0) {
+      await Promise.allSettled(
+        missingEntries.map(([qKey, targetMemberId]) =>
+          submitVote({
+            sessionId,
+            questionId: qMap[qKey],
+            voterId,
+            targetMemberId,
+          })
+        )
+      );
+    }
+
+    const synced = await refreshGameSync();
+    const finalRows = synced?.rows || latestRows;
+    return new Set(
+      finalRows.filter((r) => r.voter_id === voterId).map((r) => r.question_id)
+    ).size;
+  }, [isSupabaseMode, refreshGameSync]);
 
   const refreshWrappedStats = useCallback(async () => {
     if (
@@ -1095,18 +1324,25 @@ export function CircleProvider({ children }) {
     }
   }, [isSupabaseMode, state.persistenceMode, activeSessionId]);
 
-  const completeQuiz = async () => {
-    if (isSupabaseMode && state.persistenceMode === 'supabase' && state.session?.id) {
+  const completeQuiz = useCallback(async () => {
+    const currentState = latestStateRef.current;
+    if (
+      isSupabaseMode &&
+      currentState.persistenceMode === 'supabase' &&
+      currentState.session?.id
+    ) {
+      const sessionId = currentState.session.id;
+      const circleId = currentState.circle?.id;
       try {
-        const updatedSession = await updateSessionStatus(
-          state.session.id,
-          'completed'
-        );
-        const rpcStats = await fetchWrappedStatsRpc(state.session.id);
-        if (rpcStats && state.circle?.id) {
+        const updatedSession =
+          currentState.session.status === 'completed'
+            ? currentState.session
+            : await updateSessionStatus(sessionId, 'completed');
+        const rpcStats = await fetchWrappedStatsRpc(sessionId);
+        if (rpcStats && circleId) {
           await saveWrappedResultSnapshot({
-            sessionId: state.session.id,
-            circleId: state.circle.id,
+            sessionId,
+            circleId,
             stats: rpcStats,
           }).catch(() => {});
         }
@@ -1126,7 +1362,7 @@ export function CircleProvider({ children }) {
       ...prev,
       quizStatus: 'completed',
     }));
-  };
+  }, [isSupabaseMode]);
 
   const resetQuiz = async () => {
     try {
@@ -1189,6 +1425,11 @@ export function CircleProvider({ children }) {
     state.votes,
   ]);
 
+  const currentMember = useMemo(
+    () => state.members.find((m) => m.id === state.currentUserId) || null,
+    [state.members, state.currentUserId]
+  );
+
   const shareUrl = useMemo(() => {
     const code = state.circle?.invite_code || state.circle?.inviteCode;
     if (!code) return '';
@@ -1200,6 +1441,7 @@ export function CircleProvider({ children }) {
     ...state,
     circleId: state.circle?.id || null,
     memberId: state.currentUserId || null,
+    currentMember,
     sessionId: state.session?.id || null,
     isSupabaseMode,
     isDemoMode,
@@ -1212,6 +1454,9 @@ export function CircleProvider({ children }) {
     createCircle,
     joinCircle,
     refreshMembers,
+    refreshCircleSession,
+    refreshGameSync,
+    ensureAllVotesSubmitted,
     addDemoFriend,
     removeMember,
     startQuiz,

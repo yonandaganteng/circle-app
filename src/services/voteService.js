@@ -438,8 +438,18 @@ export async function saveWrappedResultSnapshot({ sessionId, circleId, stats }) 
 export function subscribeToSessionVotes(sessionId, onVotesSync) {
   if (!supabase || !sessionId) return () => {};
 
+  const syncVotes = async () => {
+    try {
+      const rows = await fetchSessionVotes(sessionId);
+      onVotesSync?.(rows);
+    } catch {
+      // Ignore transient fetch failures; subsequent events reconcile
+    }
+  };
+
+  const channelId = `session-votes:${sessionId}:${Math.random().toString(36).slice(2, 7)}`;
   const channel = supabase
-    .channel(`session-votes:${sessionId}`)
+    .channel(channelId)
     .on(
       'postgres_changes',
       {
@@ -448,16 +458,13 @@ export function subscribeToSessionVotes(sessionId, onVotesSync) {
         table: 'votes',
         filter: `session_id=eq.${sessionId}`,
       },
-      async () => {
-        try {
-          const rows = await fetchSessionVotes(sessionId);
-          onVotesSync?.(rows);
-        } catch {
-          // Ignore transient fetch failures; subsequent events reconcile
-        }
-      }
+      syncVotes
     )
-    .subscribe();
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        syncVotes();
+      }
+    });
 
   return () => {
     supabase.removeChannel(channel);

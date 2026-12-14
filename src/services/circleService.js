@@ -542,6 +542,21 @@ export async function updateSessionStatus(sessionId, status) {
   return mapSessionRow(data);
 }
 
+export async function fetchLatestSession(circleId) {
+  if (!supabase || !circleId) return null;
+
+  const { data: latestSessions, error } = await supabase
+    .from('sessions')
+    .select('*')
+    .eq('circle_id', circleId)
+    .order('created_at', { ascending: false })
+    .limit(1);
+
+  if (error) throw error;
+  const sessionRow = Array.isArray(latestSessions) ? latestSessions[0] : latestSessions;
+  return mapSessionRow(sessionRow);
+}
+
 /**
  * Subscribe to real-time INSERT / UPDATE / DELETE changes on `members` and `sessions`
  * for an active circle.
@@ -551,6 +566,33 @@ export function subscribeToCircleMembers(
   { onMemberInsert, onMembersSync, onSessionChange, onSyncError } = {}
 ) {
   if (!supabase || !circleId) return () => {};
+
+  const handleSessionPayload = async (payload) => {
+    if (!payload?.new) return;
+    const nextSession = mapSessionRow(payload.new);
+    let questionMap = null;
+    if (
+      nextSession?.id &&
+      (payload.eventType === 'INSERT' ||
+        nextSession.status === 'active' ||
+        nextSession.status === 'in_progress')
+    ) {
+      try {
+        const { data: qRows } = await supabase
+          .from('questions')
+          .select('*')
+          .eq('session_id', nextSession.id)
+          .order('order_index', { ascending: true });
+        const builtMap = buildQuestionKeyMap(qRows || []);
+        if (Object.keys(builtMap).length > 0) {
+          questionMap = builtMap;
+        }
+      } catch {
+        questionMap = null;
+      }
+    }
+    onSessionChange?.(nextSession, questionMap);
+  };
 
   const channelId = `circle-lobby:${circleId}:${Math.random().toString(36).slice(2, 7)}`;
   const channel = supabase
@@ -578,37 +620,22 @@ export function subscribeToCircleMembers(
     .on(
       'postgres_changes',
       {
-        event: '*',
+        event: 'INSERT',
         schema: 'public',
         table: 'sessions',
         filter: `circle_id=eq.${circleId}`,
       },
-      async (payload) => {
-        if (!payload?.new) return;
-        const nextSession = mapSessionRow(payload.new);
-        let questionMap = null;
-        if (
-          nextSession?.id &&
-          (payload.eventType === 'INSERT' ||
-            nextSession.status === 'active' ||
-            nextSession.status === 'in_progress')
-        ) {
-          try {
-            const { data: qRows } = await supabase
-              .from('questions')
-              .select('*')
-              .eq('session_id', nextSession.id)
-              .order('order_index', { ascending: true });
-            const builtMap = buildQuestionKeyMap(qRows || []);
-            if (Object.keys(builtMap).length > 0) {
-              questionMap = builtMap;
-            }
-          } catch {
-            questionMap = null;
-          }
-        }
-        onSessionChange?.(nextSession, questionMap);
-      }
+      handleSessionPayload
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'sessions',
+        filter: `circle_id=eq.${circleId}`,
+      },
+      handleSessionPayload
     )
     .subscribe(async (status) => {
       if (status === 'SUBSCRIBED') {

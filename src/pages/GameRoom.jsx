@@ -1,5 +1,13 @@
-import { ArrowLeft, Check, Loader2, Sparkles } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Clock,
+  Eye,
+  Loader2,
+  Sparkles,
+  Users,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import MemberAvatar from '../components/MemberAvatar';
 import QuestionCard from '../components/QuestionCard';
@@ -37,25 +45,37 @@ export default function GameRoom() {
     circle,
     session,
     members,
+    currentUserId,
+    currentMember,
     votes,
     sessionVotes,
     isSupabaseMode,
     persistenceMode,
+    authReady,
     supabaseError,
     isRestoringSession,
     castVote,
     completeQuiz,
+    refreshGameSync,
+    ensureAllVotesSubmitted,
   } = useCircle();
 
+  const totalQuestions = MOCK_QUESTIONS.length;
+  const isLive = isSupabaseMode && persistenceMode === 'supabase';
   const sessionKey = session?.id || circle?.id || '';
+
   const [currentIndex, setCurrentIndex] = useState(() =>
     sessionKey ? readStoredQuestionIndex(sessionKey, votes) : 0
   );
   const [selectedMemberId, setSelectedMemberId] = useState(null);
   const [isTransitioning, setIsTransitioning] = useState(false);
   const [isCalculating, setIsCalculating] = useState(false);
+  const [isWaitingForSquad, setIsWaitingForSquad] = useState(false);
+  const [isSyncingVotes, setIsSyncingVotes] = useState(false);
   const timerRef = useRef(null);
   const prevSessionKeyRef = useRef(sessionKey);
+  const pendingVotePromisesRef = useRef([]);
+  const hasCompletedRedirectRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -71,6 +91,13 @@ export default function GameRoom() {
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
       setCurrentIndex(readStoredQuestionIndex(sessionKey, votes));
+      setSelectedMemberId(null);
+      setIsTransitioning(false);
+      setIsCalculating(false);
+      setIsWaitingForSquad(false);
+      setIsSyncingVotes(false);
+      pendingVotePromisesRef.current = [];
+      hasCompletedRedirectRef.current = false;
     }
   }, [sessionKey, votes]);
 
@@ -85,6 +112,171 @@ export default function GameRoom() {
       // Ignore storage quota errors
     }
   }, [sessionKey, currentIndex]);
+
+  // Hitung progres jawaban tiap anggota secara real-time dari `sessionVotes`
+  const memberProgressList = useMemo(() => {
+    const questionsByVoter = new Map();
+    (sessionVotes || []).forEach((row) => {
+      if (!row?.voter_id || !row?.question_id) return;
+      if (!questionsByVoter.has(row.voter_id)) {
+        questionsByVoter.set(row.voter_id, new Set());
+      }
+      questionsByVoter.get(row.voter_id).add(row.question_id);
+    });
+
+    return (members || []).map((member) => {
+      const dbCount = Math.min(
+        questionsByVoter.get(member.id)?.size || 0,
+        totalQuestions
+      );
+      const isSelf = member.id === currentUserId;
+      const localCount = isSelf
+        ? Math.min(Object.keys(votes || {}).length, totalQuestions)
+        : 0;
+      const answeredCount =
+        isSelf && isWaitingForSquad ? Math.max(dbCount, localCount) : dbCount;
+
+      return {
+        ...member,
+        dbCount,
+        answeredCount,
+        isDone: !member.isDemo && dbCount >= totalQuestions,
+      };
+    });
+  }, [
+    members,
+    sessionVotes,
+    currentUserId,
+    votes,
+    isWaitingForSquad,
+    totalQuestions,
+  ]);
+
+  const votingMembersProgress = useMemo(() => {
+    const nonDemo = memberProgressList.filter((m) => !m.isDemo);
+    return nonDemo.length > 0 ? nonDemo : memberProgressList;
+  }, [memberProgressList]);
+
+  const finishedMembersCount = votingMembersProgress.filter(
+    (m) => m.isDone
+  ).length;
+  const totalVotingMembers = votingMembersProgress.length;
+  const totalVotesInSession = (sessionVotes || []).length;
+  const expectedTotalVotes = totalVotingMembers * totalQuestions;
+  const allVotesCollected =
+    totalVotingMembers > 0 &&
+    (finishedMembersCount >= totalVotingMembers ||
+      totalVotesInSession >= expectedTotalVotes);
+  const isSessionCompleted = session?.status === 'completed';
+
+  const selfMemberProgress = memberProgressList.find(
+    (m) => m.id === currentUserId
+  );
+  const hasSelfFinishedAll =
+    (selfMemberProgress?.dbCount || 0) >= totalQuestions ||
+    Object.keys(votes || {}).length >= totalQuestions;
+
+  // Jika user reload halaman saat sudah menyelesaikan ke-10 pertanyaan, langsung tampilkan Waiting Room
+  useEffect(() => {
+    if (
+      isLive &&
+      !isRestoringSession &&
+      session?.id &&
+      !isSessionCompleted &&
+      hasSelfFinishedAll &&
+      !allVotesCollected &&
+      !isWaitingForSquad &&
+      !isCalculating &&
+      !isTransitioning
+    ) {
+      setIsWaitingForSquad(true);
+    }
+  }, [
+    isLive,
+    isRestoringSession,
+    session?.id,
+    isSessionCompleted,
+    hasSelfFinishedAll,
+    allVotesCollected,
+    isWaitingForSquad,
+    isCalculating,
+    isTransitioning,
+  ]);
+
+  const selfDbCount = selfMemberProgress?.dbCount || 0;
+  const selfNeedsSyncRef = useRef(false);
+  selfNeedsSyncRef.current =
+    isWaitingForSquad && !isSyncingVotes && selfDbCount < totalQuestions;
+
+  // Polling fallback setiap 2.5 detik untuk `votes` dan `sessions` mendampingi Supabase Realtime
+  useEffect(() => {
+    if (
+      !isLive ||
+      !authReady ||
+      !session?.id ||
+      hasCompletedRedirectRef.current
+    ) {
+      return undefined;
+    }
+
+    const syncTick = () => {
+      if (selfNeedsSyncRef.current) {
+        ensureAllVotesSubmitted();
+      } else {
+        refreshGameSync();
+      }
+    };
+
+    syncTick();
+    const pollTimer = setInterval(syncTick, 2500);
+
+    return () => {
+      clearInterval(pollTimer);
+    };
+  }, [isLive, authReady, session?.id, refreshGameSync, ensureAllVotesSubmitted]);
+
+  // Arahkan semua pemain ke /wrapped secara serentak saat seluruh vote terkumpul atau session completed
+  useEffect(() => {
+    if (
+      !isLive ||
+      !session?.id ||
+      isSyncingVotes ||
+      hasCompletedRedirectRef.current
+    ) {
+      return;
+    }
+
+    const shouldFinalize =
+      isSessionCompleted ||
+      ((isWaitingForSquad || hasSelfFinishedAll) && allVotesCollected);
+
+    if (!shouldFinalize) return;
+
+    hasCompletedRedirectRef.current = true;
+    setIsCalculating(true);
+
+    (async () => {
+      try {
+        sessionStorage.removeItem(GAME_PROGRESS_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      await completeQuiz();
+      timerRef.current = setTimeout(() => {
+        navigate('/wrapped');
+      }, 450);
+    })();
+  }, [
+    isLive,
+    session?.id,
+    isSyncingVotes,
+    isSessionCompleted,
+    isWaitingForSquad,
+    hasSelfFinishedAll,
+    allVotesCollected,
+    completeQuiz,
+    navigate,
+  ]);
 
   if (isRestoringSession && !circle) {
     return (
@@ -149,19 +341,25 @@ export default function GameRoom() {
     );
   }
 
-  const totalQuestions = MOCK_QUESTIONS.length;
   const currentQuestion = MOCK_QUESTIONS[currentIndex];
   const progressPct = Math.round(((currentIndex + 1) / totalQuestions) * 100);
   const existingVote = currentQuestion ? votes[currentQuestion.id] : null;
   const activeChoice = selectedMemberId || existingVote;
-  const isLive = isSupabaseMode && persistenceMode === 'supabase';
+
+  const isHost = Boolean(
+    currentMember?.isHost ||
+      currentMember?.is_host ||
+      (circle?.createdBy && currentMember?.userId === circle.createdBy) ||
+      (members[0]?.id && currentUserId === members[0].id)
+  );
 
   const handleVote = (memberId) => {
     if (isTransitioning || !currentQuestion) return;
 
     setSelectedMemberId(memberId);
     setIsTransitioning(true);
-    castVote(currentQuestion.id, memberId);
+    const votePromise = castVote(currentQuestion.id, memberId);
+    pendingVotePromisesRef.current.push(votePromise);
 
     timerRef.current = setTimeout(async () => {
       if (currentIndex + 1 < totalQuestions) {
@@ -169,16 +367,29 @@ export default function GameRoom() {
         setSelectedMemberId(null);
         setIsTransitioning(false);
       } else {
-        setIsCalculating(true);
         try {
           sessionStorage.removeItem(GAME_PROGRESS_STORAGE_KEY);
         } catch {
           // Ignore storage errors
         }
-        await completeQuiz();
-        timerRef.current = setTimeout(() => {
-          navigate('/wrapped');
-        }, 450);
+
+        if (!isLive) {
+          setIsCalculating(true);
+          await completeQuiz();
+          timerRef.current = setTimeout(() => {
+            navigate('/wrapped');
+          }, 450);
+          return;
+        }
+
+        // Masuk Waiting Room & pastikan seluruh 10 vote tersimpan ke Supabase
+        setIsTransitioning(false);
+        setIsSyncingVotes(true);
+        setIsWaitingForSquad(true);
+        await Promise.allSettled(pendingVotePromisesRef.current);
+        pendingVotePromisesRef.current = [];
+        await ensureAllVotesSubmitted();
+        setIsSyncingVotes(false);
       }
     }, 360);
   };
@@ -187,6 +398,21 @@ export default function GameRoom() {
     if (currentIndex === 0 || isTransitioning) return;
     setSelectedMemberId(null);
     setCurrentIndex((prev) => prev - 1);
+  };
+
+  const handleForceReveal = async () => {
+    if (hasCompletedRedirectRef.current) return;
+    hasCompletedRedirectRef.current = true;
+    setIsCalculating(true);
+    try {
+      sessionStorage.removeItem(GAME_PROGRESS_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    await completeQuiz();
+    timerRef.current = setTimeout(() => {
+      navigate('/wrapped');
+    }, 350);
   };
 
   if (isCalculating) {
@@ -203,6 +429,150 @@ export default function GameRoom() {
             Generating your official 2026 Circle Wrapped receipt.
           </p>
         </div>
+      </main>
+    );
+  }
+
+  if (isLive && isWaitingForSquad) {
+    const waitingPct =
+      totalVotingMembers > 0
+        ? Math.round((finishedMembersCount / totalVotingMembers) * 100)
+        : 0;
+
+    return (
+      <main className="w-full max-w-md mx-auto px-4 pt-6 pb-14 space-y-5">
+        {supabaseError && (
+          <div className="bg-accent-coral/15 border-2 border-accent-coral rounded-2xl p-3 text-xs font-semibold text-off-white leading-relaxed">
+            <span className="font-display font-extrabold uppercase tracking-wider text-accent-coral mr-1.5">
+              Supabase Error:
+            </span>
+            {supabaseError}
+          </div>
+        )}
+
+        <section className="brutal-card p-6 text-center space-y-4 animate-pop-in">
+          <div className="flex justify-center">
+            <StickerBadge color="yellow" rotate={-2} size="sm" icon={Clock}>
+              WAITING ROOM
+            </StickerBadge>
+          </div>
+
+          <div className="w-14 h-14 mx-auto bg-accent-purple border-2 border-black rounded-2xl shadow-brutal flex items-center justify-center">
+            <Loader2 className="w-7 h-7 text-black stroke-[2.5] animate-spin" />
+          </div>
+
+          <div className="space-y-1.5">
+            <h1 className="font-display font-extrabold text-2xl leading-tight text-off-white">
+              Waiting for squad to finish...
+            </h1>
+            <p className="text-xs sm:text-sm text-off-white/75">
+              Menunggu teman circle selesai menjawab semua pertanyaan. Hasil
+              Wrapped akan terbuka otomatis secara bersamaan!
+            </p>
+          </div>
+
+          <div className="bg-canvas-dark border-2 border-black rounded-2xl p-3.5 space-y-2.5 text-left">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-display font-extrabold text-xs uppercase tracking-wider text-accent-lime">
+                <Users className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span>
+                  {finishedMembersCount} / {totalVotingMembers} members finished
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] font-display font-bold text-off-white/70">
+                <Loader2 className="w-3 h-3 animate-spin text-accent-yellow" />
+                <span>{isSyncingVotes ? 'Saving...' : 'Syncing live'}</span>
+              </span>
+            </div>
+
+            <div className="h-3 w-full bg-card-dark border-2 border-black rounded-full overflow-hidden">
+              <div
+                style={{ width: `${waitingPct}%` }}
+                className="h-full bg-accent-lime border-r-2 border-black transition-all duration-300 ease-out"
+              />
+            </div>
+
+            <p className="text-[11px] font-display font-bold text-off-white/55">
+              {totalVotesInSession} / {expectedTotalVotes} votes collected
+            </p>
+          </div>
+        </section>
+
+        <section className="brutal-card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="font-display font-extrabold text-xs uppercase tracking-wider text-off-white/80">
+              SQUAD STATUS
+            </span>
+            <span className="text-[11px] font-display font-bold text-accent-purple">
+              Auto-redirect active
+            </span>
+          </div>
+
+          <ul className="space-y-2.5">
+            {memberProgressList.map((member) => {
+              const isYou = member.id === currentUserId;
+              return (
+                <li
+                  key={member.id}
+                  className="flex items-center justify-between gap-3 p-2.5 bg-canvas-dark border-2 border-black rounded-xl"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <MemberAvatar member={member} size="xs" />
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-display font-bold text-xs text-off-white truncate">
+                        {member.nickname}
+                      </span>
+                      {isYou && (
+                        <span className="px-1.5 py-0.5 text-[9px] font-display font-extrabold bg-accent-lime text-black rounded border border-black shrink-0">
+                          YOU
+                        </span>
+                      )}
+                      {member.isHost && (
+                        <span className="px-1.5 py-0.5 text-[9px] font-display font-extrabold bg-accent-yellow text-black rounded border border-black shrink-0">
+                          HOST
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {member.isDemo ? (
+                    <span className="px-2.5 py-1 bg-card-dark text-off-white/60 font-display font-extrabold text-[10px] uppercase tracking-wider border border-black rounded-lg shrink-0">
+                      DEMO
+                    </span>
+                  ) : member.isDone ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-accent-lime text-black font-display font-extrabold text-[10px] uppercase tracking-wider border border-black rounded-lg shrink-0">
+                      <Check className="w-3 h-3 stroke-[3]" />
+                      <span>DONE</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-accent-yellow/15 text-accent-yellow font-display font-extrabold text-[10px] uppercase tracking-wider border border-accent-yellow/40 rounded-lg shrink-0">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>
+                        {member.answeredCount}/{totalQuestions}
+                      </span>
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+
+        {isHost && (
+          <section className="space-y-2 text-center">
+            <button
+              type="button"
+              onClick={handleForceReveal}
+              className="brutal-btn w-full py-3 px-4 bg-card-dark hover:bg-[#362C4B] text-off-white font-display font-bold text-xs rounded-2xl flex items-center justify-center gap-2"
+            >
+              <Eye className="w-4 h-4 text-accent-yellow stroke-[2.5]" />
+              <span>Reveal Result Now (Skip Waiting)</span>
+            </button>
+            <p className="text-[11px] text-off-white/55">
+              Host control: reveal Wrapped for everyone if a friend went AFK.
+            </p>
+          </section>
+        )}
       </main>
     );
   }
