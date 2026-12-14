@@ -47,6 +47,28 @@ function triggerPngDownload(dataUrl, filename) {
   link.click();
 }
 
+// Direct REST fetch for raw session votes so per-member X/10 progress is accurate
+async function fetchRawVotesForSession(sessionId) {
+  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+  const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+  if (!supabaseUrl || !supabaseKey || !sessionId) return null;
+
+  const url = `${supabaseUrl}/rest/v1/votes?session_id=eq.${encodeURIComponent(
+    sessionId
+  )}&select=id,voter_member_id,question_id`;
+
+  const res = await fetch(url, {
+    headers: {
+      apikey: supabaseKey,
+      Authorization: `Bearer ${supabaseKey}`,
+    },
+  });
+
+  if (!res.ok) return null;
+  const rows = await res.json();
+  return Array.isArray(rows) ? rows : null;
+}
+
 export default function Wrapped() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -69,6 +91,7 @@ export default function Wrapped() {
   const [toast, setToast] = useState('');
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
   const [forceRevealed, setForceRevealed] = useState(false);
+  const [rawSessionVotes, setRawSessionVotes] = useState([]);
   const [codeFetchState, setCodeFetchState] = useState({
     code: '',
     data: null,
@@ -96,13 +119,17 @@ export default function Wrapped() {
 
   const shouldFetchByCode = Boolean(activeCircleCode && isSupabaseMode);
   const isCodeFetchDone = codeFetchState.code === activeCircleCode;
-  const isLoadingCodeWrapped = Boolean(urlCode) && shouldFetchByCode && !isCodeFetchDone;
+  const isLoadingCodeWrapped =
+    Boolean(urlCode) && shouldFetchByCode && !isCodeFetchDone;
   const codeWrappedData =
     shouldFetchByCode && isCodeFetchDone ? codeFetchState.data : null;
   const codeLoadError =
     shouldFetchByCode && isCodeFetchDone ? codeFetchState.error : '';
 
-  // Load & live-sync Wrapped directly from Supabase using invite_code
+  const resolvedSessionId =
+    session?.id || codeWrappedData?.sessionId || wrappedResults?.sessionId;
+
+  // Load & live-sync Wrapped stats + raw per-member votes from Supabase
   useEffect(() => {
     if (!shouldFetchByCode) {
       return undefined;
@@ -111,10 +138,11 @@ export default function Wrapped() {
     let active = true;
     let unsubscribeVotes = null;
 
-    const syncLatestWrapped = async () => {
+    const syncAllLiveData = async () => {
       try {
         const stats = await fetchWrappedByInviteCode(activeCircleCode);
         if (!active) return;
+
         setCodeFetchState({
           code: activeCircleCode,
           data: stats,
@@ -122,14 +150,26 @@ export default function Wrapped() {
             ? ''
             : `Hasil Wrapped untuk kode "${activeCircleCode}" belum ditemukan atau belum ada vote.`,
         });
-        if (stats?.sessionId && !unsubscribeVotes) {
-          unsubscribeVotes = subscribeToSessionVotes(stats.sessionId, () => {
-            syncLatestWrapped();
-          });
+
+        const targetSessionId = session?.id || stats?.sessionId;
+        if (targetSessionId) {
+          const rows = await fetchRawVotesForSession(targetSessionId);
+          if (active && Array.isArray(rows)) {
+            setRawSessionVotes(rows);
+          }
+
+          if (!unsubscribeVotes) {
+            unsubscribeVotes = subscribeToSessionVotes(targetSessionId, () => {
+              syncAllLiveData();
+              if (!urlCode && typeof refreshWrappedStats === 'function') {
+                refreshWrappedStats();
+              }
+            });
+          }
         }
       } catch (err) {
         if (!active) return;
-        console.error('[CIRCLE?!] Failed to load Wrapped by invite_code:', err);
+        console.error('[CIRCLE?!] Failed to sync Wrapped:', err);
         setCodeFetchState({
           code: activeCircleCode,
           data: null,
@@ -139,16 +179,22 @@ export default function Wrapped() {
       }
     };
 
-    syncLatestWrapped();
-    // Polling fallback every 3s in case Supabase Realtime publication is disabled
-    const pollTimer = setInterval(syncLatestWrapped, 3000);
+    syncAllLiveData();
+    // Auto-poll every 2.5 seconds so UI updates automatically without manual refresh
+    const pollTimer = setInterval(syncAllLiveData, 2500);
 
     return () => {
       active = false;
       clearInterval(pollTimer);
       if (unsubscribeVotes) unsubscribeVotes();
     };
-  }, [shouldFetchByCode, activeCircleCode]);
+  }, [
+    shouldFetchByCode,
+    activeCircleCode,
+    session?.id,
+    urlCode,
+    refreshWrappedStats,
+  ]);
 
   // Fallback support for legacy ?data= links when ?code= is not provided
   const legacySharedData = useMemo(() => {
@@ -167,7 +213,7 @@ export default function Wrapped() {
       legacySharedData ||
       !isSupabaseMode ||
       persistenceMode !== 'supabase' ||
-      !session?.id
+      !resolvedSessionId
     ) {
       return;
     }
@@ -177,8 +223,9 @@ export default function Wrapped() {
     legacySharedData,
     isSupabaseMode,
     persistenceMode,
-    session?.id,
+    resolvedSessionId,
     sessionVotes?.length,
+    rawSessionVotes.length,
     refreshWrappedStats,
   ]);
 
@@ -215,7 +262,7 @@ export default function Wrapped() {
     };
   }, [rawResults, members]);
 
-  // Compute completion progress per member from all available vote & stats sources
+  // Compute real-time completion progress per member (10 questions total)
   const memberProgressList = useMemo(() => {
     const squad =
       Array.isArray(members) && members.length > 0
@@ -224,14 +271,13 @@ export default function Wrapped() {
           ? activeResults.members
           : [];
 
-    const votesSource = Array.isArray(sessionVotes)
-      ? sessionVotes
-      : Array.isArray(activeResults?.votes)
-        ? activeResults.votes
-        : [];
+    const combinedVotes = [
+      ...(Array.isArray(rawSessionVotes) ? rawSessionVotes : []),
+      ...(Array.isArray(sessionVotes) ? sessionVotes : []),
+    ];
 
     const questionsByMember = new Map();
-    votesSource.forEach((v) => {
+    combinedVotes.forEach((v) => {
       const voterId =
         v.voter_member_id ||
         v.voterMemberId ||
@@ -246,33 +292,21 @@ export default function Wrapped() {
       }
       questionsByMember
         .get(voterId)
-        .add(qId != null ? String(qId) : `v_${questionsByMember.get(voterId).size}`);
+        .add(
+          qId != null ? String(qId) : `v_${questionsByMember.get(voterId).size}`
+        );
     });
-
-    // Also check total votes submitted across the entire session (10 votes per member)
-    const totalVotesInResults =
-      activeResults?.totalVotes ||
-      activeResults?.voteCount ||
-      votesSource.length ||
-      0;
-    const expectedTotalVotes = squad.length * 10;
-    const allVotesCompleteGlobally =
-      squad.length > 0 && totalVotesInResults >= expectedTotalVotes;
 
     return squad.map((m) => {
-      const directCount =
-        m.votesCount ??
-        m.answeredCount ??
-        questionsByMember.get(m.id)?.size ??
-        0;
-      const resolvedCount = allVotesCompleteGlobally ? 10 : Math.min(directCount, 10);
+      const answeredCount = questionsByMember.get(m.id)?.size || 0;
+      const clampedCount = Math.min(answeredCount, 10);
       return {
         ...m,
-        answeredCount: resolvedCount,
-        isDone: resolvedCount >= 10,
+        answeredCount: clampedCount,
+        isDone: clampedCount >= 10,
       };
     });
-  }, [members, sessionVotes, activeResults]);
+  }, [members, activeResults, rawSessionVotes, sessionVotes]);
 
   const completedCount = memberProgressList.filter((m) => m.isDone).length;
   const totalSquadCount = memberProgressList.length;
@@ -288,7 +322,7 @@ export default function Wrapped() {
         currentMember?.id === memberProgressList[0].id)
   );
 
-  // Show Waiting Room when inside an active session and not all members have finished 10 questions
+  // Show Waiting Room only while at least one squad member still has < 10 votes
   const isWaitingForSquad =
     !urlCode &&
     !legacySharedData &&
@@ -342,7 +376,7 @@ export default function Wrapped() {
     );
   }
 
-  // Opsi A: Waiting Room until all squad members complete all 10 questions
+  // Waiting Room until all squad members complete all 10 questions
   if (isWaitingForSquad) {
     return (
       <main className="w-full max-w-md mx-auto px-4 pt-6 pb-14 space-y-5">
@@ -408,13 +442,13 @@ export default function Wrapped() {
             <span>
               {isHost
                 ? 'Reveal Result Now (Skip Waiting)'
-                : 'View Current Result Anyway'}
+                : 'Peek Current Result Anyway'}
             </span>
           </button>
           <p className="text-[11px] text-off-white/55">
             {isHost
               ? 'Host control: unlock early if someone went AFK.'
-              : 'Waiting for everyone to finish — or tap above to peek early.'}
+              : 'Results will unlock automatically the second everyone hits 10/10!'}
           </p>
         </section>
       </main>
